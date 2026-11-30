@@ -924,7 +924,7 @@ def macos_audio_capture(
     try:
         if not os.path.isfile(MAC_AUDIO_HELPER):
             raise FileNotFoundError(
-                "No existe el capturador macOS. Ejecuta start_transcribe.sh para compilarlo."
+                "No existe el capturador macOS. Ejecuta macos/build_audio_capture.sh para compilarlo."
             )
 
         process = subprocess.Popen(
@@ -1012,12 +1012,17 @@ def macos_audio_capture(
 
                 if (
                     MAC_NATIVE_MICROPHONE
+                    and native_microphone_deadline_ns is not None
                     and not native_microphone_ready.is_set()
                     and not stop_event.is_set()
                     and time.monotonic_ns() > native_microphone_deadline_ns
                 ):
-                    raise RuntimeError(
-                        "ScreenCaptureKit no entregó muestras del micrófono macOS"
+                    # A missing microphone degrades the session, it never ends it:
+                    # the call audio on the system stream is still worth transcribing.
+                    native_microphone_deadline_ns = None
+                    print(
+                        "⚠️ ScreenCaptureKit no entregó micrófono; se sigue "
+                        "transcribiendo el audio del sistema"
                     )
 
                 final_input_drained = (
@@ -1080,11 +1085,33 @@ def macos_audio_capture(
 
 
 def windows_audio_capture(stop_event, error_queue, capture_done):
+    """Capture Windows audio, retrying transient failures instead of ending the meeting.
+
+    A device swap, a sleep/wake cycle or an RDP reconnect must never stop the
+    transcription while the call still has audio: only a session where no source
+    ever delivered audio ends it, because nothing can be transcribed.
+    """
+    from windows_audio import NoAudioSourcesError, capture
+
+    attempts = 0
     try:
-        from windows_audio import capture
-        capture(audio_queue, stop_event, error_queue, rate=SAMPLE_RATE,
-                microphone_name=WINDOWS_MICROPHONE, speaker_name=WINDOWS_SPEAKER,
-                buffer_seconds=WINDOWS_BUFFER_SECONDS)
+        while not stop_event.is_set():
+            try:
+                capture(audio_queue, stop_event, error_queue, rate=SAMPLE_RATE,
+                        microphone_name=WINDOWS_MICROPHONE,
+                        speaker_name=WINDOWS_SPEAKER,
+                        buffer_seconds=WINDOWS_BUFFER_SECONDS)
+                return
+            except NoAudioSourcesError as error:
+                error_queue.put(error)
+                stop_event.set()
+                return
+            except Exception as error:
+                attempts += 1
+                delay = min(2 ** min(attempts, 4), 10)
+                print(f"⚠️ La captura de audio Windows se detuvo "
+                      f"({type(error).__name__}: {error}); se reintenta en {delay}s")
+                stop_event.wait(delay)
     except Exception as error:
         error_queue.put(error)
         stop_event.set()
