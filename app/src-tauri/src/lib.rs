@@ -11,6 +11,7 @@ use tauri::menu::MenuEvent;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use model_hub::ModelHubState;
 use report_pipeline::AiRuntimeState;
@@ -20,9 +21,17 @@ use stt_worker::SttWorkerState;
 const TRAY_SHOW: &str = "tray-show-session";
 const TRAY_SETTINGS: &str = "tray-settings";
 const TRAY_QUIT: &str = "tray-quit";
+/// Title and body of the notice shown when a second copy is started.
+const ALREADY_RUNNING_TITLE: &str = "Meeting Transcriber ya está abierto";
+const ALREADY_RUNNING_MESSAGE: &str =
+    "Ya hay una copia de Meeting Transcriber en ejecución. Se abrió esa ventana; no se inició otra sesión.";
 
 pub fn run() {
     let app = tauri::Builder::default()
+        // Must be the first plugin: a second launch has to reach the running copy.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            focus_running_instance(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -84,6 +93,16 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+/// Brings the running copy forward and tells the user why nothing new started.
+fn focus_running_instance(app: &AppHandle) {
+    let _ = report_pipeline::show_window(app, report_pipeline::MAIN_WINDOW);
+    app.dialog()
+        .message(ALREADY_RUNNING_MESSAGE)
+        .title(ALREADY_RUNNING_TITLE)
+        .kind(MessageDialogKind::Info)
+        .show(|_| {});
 }
 
 /// Tray icon with the session, settings and quit entries.
