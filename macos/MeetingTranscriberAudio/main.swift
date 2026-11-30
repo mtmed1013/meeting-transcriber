@@ -52,6 +52,10 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
 #if NATIVE_MICROPHONE
     private var reportedMicrophoneSample = false
 #endif
+    /// Called when ScreenCaptureKit stops the stream; the controller reopens it.
+    var onStreamStop: ((Error) -> Void)?
+    /// Uptime of the last delivered microphone sample, used to detect a silent loss.
+    private(set) var lastMicrophoneSampleAt: UInt64 = 0
 
     init(writer: FramedAudioWriter) {
         self.writer = writer
@@ -90,10 +94,13 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
 #if NATIVE_MICROPHONE
-        if outputType == .microphone && !reportedMicrophoneSample {
-            fputs("MEETING_AUDIO_MIC_READY\n", stderr)
-            fflush(stderr)
-            reportedMicrophoneSample = true
+        if outputType == .microphone {
+            lastMicrophoneSampleAt = DispatchTime.now().uptimeNanoseconds
+            if !reportedMicrophoneSample {
+                fputs("MEETING_AUDIO_MIC_READY\n", stderr)
+                fflush(stderr)
+                reportedMicrophoneSample = true
+            }
         }
 #endif
 
@@ -118,9 +125,11 @@ final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        fputs("ERROR: ScreenCaptureKit se detuvo: \(error)\n", stderr)
+        // A microphone swap or unplug stops the stream; exiting here is what used
+        // to end the whole session. The controller reopens it instead.
+        fputs("WARN: ScreenCaptureKit se detuvo: \(error)\n", stderr)
         fflush(stderr)
-        exit(2)
+        onStreamStop?(error)
     }
 }
 
@@ -288,9 +297,29 @@ final class CaptureController {
     private let writer = FramedAudioWriter()
     private let output: CaptureOutput
     private var stream: SCStream?
+    private let recoveryQueue = DispatchQueue(label: "meeting-transcriber.recovery")
+    private var watchdog: DispatchSourceTimer?
+    private var observers: [NSObjectProtocol] = []
+    private var capturing = false
+    private var reportedReady = false
+    private var recoveryAttempts = 0
+    private var recoveryInFlight = false
+    private var healthySince: UInt64 = 0
+    private var microphoneEnabled = false
+#if NATIVE_MICROPHONE
+    private var microphoneIdentifier = ""
+#endif
+
+    /// An unplugged or swapped microphone must degrade the session, never end it.
+    private let maxRecoveryAttempts = 12
+    private let microphoneSilenceSeconds: UInt64 = 5
+    private let stableSecondsBeforeRetryingMicrophone: UInt64 = 60
 
     init() {
         output = CaptureOutput(writer: writer)
+        output.onStreamStop = { [weak self] error in
+            self?.scheduleRecovery(reason: "ScreenCaptureKit se detuvo: \(error)")
+        }
     }
 
     func checkPermissions() {
@@ -327,6 +356,14 @@ final class CaptureController {
     }
 
     func start() {
+        capturing = true
+        installDeviceObservers()
+        startWatchdog()
+        beginCapture(preferMicrophone: true)
+    }
+
+    /// Resolves shareable content and hands it to `configureAndStart`.
+    private func beginCapture(preferMicrophone: Bool) {
         SCShareableContent.getExcludingDesktopWindows(
             false,
             onScreenWindowsOnly: false
@@ -334,69 +371,199 @@ final class CaptureController {
             guard let self else { return }
 
             if let error {
-                self.fail("No se pudo consultar el contenido compartible: \(error)")
+                self.scheduleRecovery(
+                    reason: "No se pudo consultar el contenido compartible: \(error)"
+                )
                 return
             }
 
             guard let display = availableContent?.displays.first else {
-                self.fail("No se encontró una pantalla disponible")
+                self.scheduleRecovery(reason: "No se encontró una pantalla disponible")
                 return
             }
 
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let configuration = SCStreamConfiguration()
-            configuration.capturesAudio = true
-            configuration.excludesCurrentProcessAudio = true
-            configuration.sampleRate = targetSampleRate
-            configuration.channelCount = outputChannelCount
+            self.configureAndStart(display: display, preferMicrophone: preferMicrophone)
+        }
+    }
 
+    private func configureAndStart(display: SCDisplay, preferMicrophone: Bool) {
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let configuration = SCStreamConfiguration()
+        configuration.capturesAudio = true
+        configuration.excludesCurrentProcessAudio = true
+        configuration.sampleRate = targetSampleRate
+        configuration.channelCount = outputChannelCount
+
+        var usesMicrophone = false
+        var microphoneID = ""
 #if NATIVE_MICROPHONE
-                configuration.captureMicrophone = true
-                guard let microphone = AVCaptureDevice.default(for: .audio) else {
-                    self.fail("No se encontró un micrófono disponible")
-                    return
-                }
-                configuration.microphoneCaptureDeviceID = microphone.uniqueID
+        if preferMicrophone, let microphone = AVCaptureDevice.default(for: .audio) {
+            configuration.captureMicrophone = true
+            configuration.microphoneCaptureDeviceID = microphone.uniqueID
+            usesMicrophone = true
+            microphoneID = microphone.uniqueID
+        } else {
+            configuration.captureMicrophone = false
+        }
+        if !usesMicrophone && microphoneEnabled {
+            fputs(
+                "WARN: Micrófono no disponible; se sigue con el audio del sistema\n",
+                stderr
+            )
+            fflush(stderr)
+        }
 #endif
 
-            do {
-                let stream = SCStream(
-                    filter: filter,
-                    configuration: configuration,
-                    delegate: self.output
-                )
-                let audioQueue = DispatchQueue(label: "meeting-transcriber.system-audio")
+        do {
+            let stream = SCStream(
+                filter: filter,
+                configuration: configuration,
+                delegate: self.output
+            )
+            try stream.addStreamOutput(
+                self.output,
+                type: .audio,
+                sampleHandlerQueue: DispatchQueue(label: "meeting-transcriber.system-audio")
+            )
+#if NATIVE_MICROPHONE
+            if usesMicrophone {
                 try stream.addStreamOutput(
                     self.output,
-                    type: .audio,
-                    sampleHandlerQueue: audioQueue
-                )
-#if NATIVE_MICROPHONE
-                    let microphoneQueue = DispatchQueue(
+                    type: .microphone,
+                    sampleHandlerQueue: DispatchQueue(
                         label: "meeting-transcriber.microphone-audio"
                     )
-                    try stream.addStreamOutput(
-                        self.output,
-                        type: .microphone,
-                        sampleHandlerQueue: microphoneQueue
-                    )
+                )
+                if !microphoneEnabled {
                     fputs("MEETING_AUDIO_MIC_ENABLED\n", stderr)
                     fflush(stderr)
+                }
+            }
 #endif
-                self.stream = stream
-                stream.startCapture { [weak self] error in
-                    guard let self else { return }
-                    if let error {
-                        self.fail("No se pudo iniciar la captura de audio del sistema: \(error)")
-                        return
-                    }
+            self.stream = stream
+            self.microphoneEnabled = usesMicrophone
+#if NATIVE_MICROPHONE
+            self.microphoneIdentifier = microphoneID
+#endif
+            stream.startCapture { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    self.scheduleRecovery(
+                        reason: "No se pudo iniciar la captura de audio: \(error)"
+                    )
+                    return
+                }
+                self.recoveryQueue.async {
+                    self.recoveryInFlight = false
+                    self.healthySince = DispatchTime.now().uptimeNanoseconds
+                }
+                if !self.reportedReady {
+                    self.reportedReady = true
                     fputs("MEETING_AUDIO_READY\n", stderr)
                     fflush(stderr)
                 }
-            } catch {
-                self.fail("No se pudo configurar ScreenCaptureKit: \(error)")
+            }
+        } catch {
+            scheduleRecovery(reason: "No se pudo configurar ScreenCaptureKit: \(error)")
+        }
+    }
+
+    /// Reopens the stream with a bounded backoff. After a few failures the
+    /// microphone is dropped and the session keeps the system audio.
+    private func scheduleRecovery(reason: String) {
+        recoveryQueue.async { [weak self] in
+            guard let self, self.capturing, !self.recoveryInFlight else { return }
+            self.recoveryInFlight = true
+            self.recoveryAttempts += 1
+            if self.recoveryAttempts > self.maxRecoveryAttempts {
+                self.fail("La captura de audio no se pudo recuperar: \(reason)")
+                return
+            }
+            let step = UInt64(min(self.recoveryAttempts - 1, 3))
+            let delay = min(UInt64(1) << step, 8)
+            fputs("WARN: \(reason); se reabre la captura en \(delay)s\n", stderr)
+            fflush(stderr)
+            self.teardownStream()
+            let preferMicrophone = self.recoveryAttempts <= 3
+            self.recoveryQueue.asyncAfter(deadline: .now() + .seconds(Int(delay))) {
+                self.recoveryInFlight = false
+                self.beginCapture(preferMicrophone: preferMicrophone)
             }
         }
+    }
+
+    private func teardownStream() {
+        guard let current = stream else { return }
+        stream = nil
+        current.stopCapture { _ in }
+    }
+
+    /// Follows the default input device and reopens the stream when it stops
+    /// delivering samples, so a swapped microphone does not silence the meeting.
+    private func startWatchdog() {
+        let timer = DispatchSource.makeTimerSource(queue: recoveryQueue)
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.capturing else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if self.healthySince != 0,
+               now &- self.healthySince > self.stableSecondsBeforeRetryingMicrophone * 1_000_000_000 {
+                self.recoveryAttempts = 0
+            }
+#if NATIVE_MICROPHONE
+            if self.microphoneEnabled, let current = AVCaptureDevice.default(for: .audio),
+               current.uniqueID != self.microphoneIdentifier {
+                self.recoveryAttempts = 0
+                let name = current.localizedName
+                self.scheduleRecovery(reason: "Cambió el micrófono predeterminado a \(name)")
+                return
+            }
+            if self.microphoneEnabled {
+                let last = self.output.lastMicrophoneSampleAt
+                if last != 0, now &- last > self.microphoneSilenceSeconds * 1_000_000_000 {
+                    self.scheduleRecovery(
+                        reason: "El micrófono dejó de entregar muestras; se reabre la captura"
+                    )
+                }
+            }
+#endif
+        }
+        timer.resume()
+        watchdog = timer
+    }
+
+    private func installDeviceObservers() {
+#if NATIVE_MICROPHONE
+        let center = NotificationCenter.default
+        observers.append(
+            center.addObserver(
+                forName: AVCaptureDevice.wasConnectedNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.recoveryQueue.async {
+                    guard let self, self.capturing, !self.microphoneEnabled else { return }
+                    self.recoveryAttempts = 0
+                    self.scheduleRecovery(reason: "Se conectó un micrófono")
+                }
+            }
+        )
+        observers.append(
+            center.addObserver(
+                forName: AVCaptureDevice.wasDisconnectedNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.recoveryQueue.async {
+                    guard let self, self.capturing, self.microphoneEnabled else { return }
+                    // Prefer the system audio on the first reopen: the microphone
+                    // that just left is not coming back immediately.
+                    self.recoveryAttempts = 3
+                    self.scheduleRecovery(reason: "Se desconectó un micrófono")
+                }
+            }
+        )
+#endif
     }
 
     private func fail(_ message: String) {
