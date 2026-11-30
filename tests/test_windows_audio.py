@@ -142,6 +142,290 @@ class WindowsAudioTests(unittest.TestCase):
         self.assertTrue(any(np.max(chunk[1]) > 0.4 for chunk in list(output.queue)))
 
 
+class WindowsAudioResilienceTests(unittest.TestCase):
+    """A microphone swap must never end the session or the call capture."""
+
+    @staticmethod
+    def recorder_factory(opened, samples=0.8):
+        class Recorder:
+            def __init__(self, device):
+                self.device = device
+
+            def __enter__(self):
+                opened.append(self.device.id)
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def record(self, numframes):
+                time.sleep(0.01)
+                return np.full((numframes, 2), samples, dtype=np.float32)
+
+        return Recorder
+
+    def test_swapping_the_default_microphone_reopens_it_and_keeps_system_audio(self):
+        stop = threading.Event()
+        output, errors = queue.Queue(), queue.Queue()
+        opened = []
+        started = time.monotonic()
+        Recorder = self.recorder_factory(opened)
+
+        def microphone(first, second):
+            def device(identifier):
+                return types.SimpleNamespace(
+                    id=identifier, name=f"Mic {identifier}", isloopback=False,
+                    recorder=lambda **kw: Recorder(types.SimpleNamespace(id=identifier)))
+            return device(first), device(second)
+
+        first, second = microphone("A", "B")
+
+        def default_microphone():
+            return first if time.monotonic() - started < 1.5 else second
+
+        speaker = types.SimpleNamespace(
+            id="speaker", name="Audio remoto", isloopback=True,
+            recorder=lambda **kw: Recorder(types.SimpleNamespace(id="speaker")))
+
+        sc = types.SimpleNamespace(
+            default_microphone=default_microphone,
+            default_speaker=lambda: speaker,
+            get_microphone=lambda **kw: speaker,
+            all_microphones=lambda include_loopback=False: [first, second])
+
+        with patch.dict(sys.modules, soundcard=sc), \
+                patch.object(windows_audio, "com_thread", contextlib.nullcontext), \
+                contextlib.redirect_stdout(io.StringIO()):
+            worker = threading.Thread(target=windows_audio.capture,
+                args=(output, stop, errors), kwargs={"rate": 1000, "buffer_seconds": 0.1})
+            worker.start()
+            time.sleep(3.2)
+            stop.set()
+            worker.join(5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(errors.empty())
+        self.assertIn("A", opened)
+        # The new default input is followed instead of staying on the old one.
+        self.assertIn("B", opened)
+        self.assertGreater(opened.count("speaker"), 0)
+        audio = list(output.queue)
+        after_swap = [chunk for chunk in audio if chunk[0] >= started + 1.5]
+        self.assertTrue(after_swap, "the call audio stopped after the microphone swap")
+
+    def test_a_returning_microphone_is_retried_before_the_penalty_expires(self):
+        stop = threading.Event()
+        output, errors = queue.Queue(), queue.Queue()
+        opened = []
+        started = time.monotonic()
+        Recorder = self.recorder_factory(opened)
+
+        def microphone(identifier):
+            return types.SimpleNamespace(
+                id=identifier, name=f"Mic {identifier}", isloopback=False,
+                recorder=lambda **kw: Recorder(types.SimpleNamespace(id=identifier)))
+
+        micro = microphone("M1")
+        broken = {True}
+
+        def refusing_recorder(**kwargs):
+            if broken:
+                raise RuntimeError("AUDCLNT_E_DEVICE_INVALIDATED")
+            return Recorder(types.SimpleNamespace(id="M1"))
+
+        micro.recorder = refusing_recorder
+
+        def all_microphones(include_loopback=False):
+            # The endpoint disappears while it is blacklisted, then comes back.
+            elapsed = time.monotonic() - started
+            return [] if 0.3 <= elapsed < 3.0 else [micro]
+
+        speaker = types.SimpleNamespace(
+            id="speaker", name="Audio remoto", isloopback=True,
+            recorder=lambda **kw: Recorder(types.SimpleNamespace(id="speaker")))
+
+        sc = types.SimpleNamespace(
+            default_microphone=lambda: (_ for _ in ()).throw(RuntimeError("no default")),
+            default_speaker=lambda: speaker,
+            get_microphone=lambda **kw: speaker,
+            all_microphones=all_microphones)
+
+        def record_successfully(**kwargs):
+            broken.clear()
+            return Recorder(types.SimpleNamespace(id="M1"))
+
+        micro.recorder = refusing_recorder
+        with patch.dict(sys.modules, soundcard=sc), \
+                patch.object(windows_audio, "com_thread", contextlib.nullcontext), \
+                patch.object(windows_audio, "DEVICE_RETRY_PENALTY_SECONDS", 60.0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            worker = threading.Thread(target=windows_audio.capture,
+                args=(output, stop, errors), kwargs={"rate": 1000, "buffer_seconds": 0.1})
+            worker.start()
+            time.sleep(0.6)
+            micro.recorder = record_successfully
+            time.sleep(8.0)
+            stop.set()
+            worker.join(5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(errors.empty())
+        self.assertIn("M1", opened)
+
+    def test_no_audio_from_any_source_is_the_only_fatal_case(self):
+        stop = threading.Event()
+        output, errors = queue.Queue(), queue.Queue()
+
+        class Broken:
+            def __enter__(self):
+                raise RuntimeError("AUDCLNT_E_ENDPOINT_CREATE_FAILED")
+
+            def __exit__(self, *args):
+                return False
+
+        def broken_device(identifier):
+            return types.SimpleNamespace(
+                id=identifier, name=identifier, isloopback=identifier == "speaker",
+                recorder=lambda **kw: Broken())
+
+        speaker, micro = broken_device("speaker"), broken_device("mic")
+        sc = types.SimpleNamespace(
+            default_microphone=lambda: micro,
+            default_speaker=lambda: speaker,
+            get_microphone=lambda **kw: speaker,
+            all_microphones=lambda include_loopback=False: [micro])
+
+        with patch.dict(sys.modules, soundcard=sc), \
+                patch.object(windows_audio, "com_thread", contextlib.nullcontext), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(windows_audio.NoAudioSourcesError):
+                windows_audio.capture(output, stop, errors, rate=1000,
+                                      buffer_seconds=0.1, startup_grace_seconds=0.5)
+        self.assertEqual(output.qsize(), 0)
+
+    def test_a_missing_microphone_never_raises_while_the_call_keeps_recording(self):
+        stop = threading.Event()
+        output, errors = queue.Queue(), queue.Queue()
+
+        class Recorder:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def record(self, numframes):
+                time.sleep(0.01)
+                return np.full((numframes, 2), 0.5, dtype=np.float32)
+
+        speaker = types.SimpleNamespace(
+            id="speaker", name="Audio remoto", isloopback=True,
+            recorder=lambda **kw: Recorder())
+
+        def no_microphone():
+            raise RuntimeError("no microphone endpoint")
+
+        sc = types.SimpleNamespace(
+            default_microphone=no_microphone,
+            default_speaker=lambda: speaker,
+            get_microphone=lambda **kw: speaker,
+            all_microphones=lambda include_loopback=False: [])
+
+        captured = {}
+
+        def run():
+            try:
+                windows_audio.capture(output, stop, errors, rate=1000,
+                                      buffer_seconds=0.1, startup_grace_seconds=0.2)
+            except BaseException as error:  # noqa: BLE001 - the test asserts no raise
+                captured["error"] = error
+
+        with patch.dict(sys.modules, soundcard=sc), \
+                patch.object(windows_audio, "com_thread", contextlib.nullcontext), \
+                contextlib.redirect_stdout(io.StringIO()):
+            worker = threading.Thread(target=run)
+            worker.start()
+            time.sleep(1.0)
+            stop.set()
+            worker.join(5)
+
+        self.assertNotIn("error", captured)
+        self.assertTrue(errors.empty())
+        self.assertGreater(output.qsize(), 0)
+
+
+
+class WindowsCaptureThreadTests(unittest.TestCase):
+    """The capture thread retries transient failures instead of ending the meeting."""
+
+    @classmethod
+    def setUpClass(cls):
+        tree = ast.parse(Path("meeting_transcriber.py").read_text(encoding="utf-8"))
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == "windows_audio_capture")
+        cls.function = function
+
+    def run_capture(self, capture_side_effect):
+        fake = types.SimpleNamespace(
+            NoAudioSourcesError=windows_audio.NoAudioSourcesError,
+            capture=capture_side_effect)
+        namespace = {
+            "audio_queue": queue.Queue(),
+            "SAMPLE_RATE": 16_000,
+            "WINDOWS_MICROPHONE": "",
+            "WINDOWS_SPEAKER": "",
+            "WINDOWS_BUFFER_SECONDS": 1.0,
+        }
+        exec(
+            compile(ast.Module(body=[self.function], type_ignores=[]),
+                    "windows-capture", "exec"),
+            namespace,
+        )
+        stop_event = threading.Event()
+        capture_done = threading.Event()
+        errors = queue.Queue()
+        with patch.dict(sys.modules, windows_audio=fake), \
+                contextlib.redirect_stdout(io.StringIO()):
+            threaded = threading.Thread(
+                target=namespace["windows_audio_capture"],
+                args=(stop_event, errors, capture_done),
+                daemon=True,
+            )
+            threaded.start()
+            threaded.join(6)
+            if threaded.is_alive():
+                stop_event.set()
+                threaded.join(2)
+        return stop_event, capture_done, errors, threaded
+
+    def test_a_transient_failure_is_retried_and_never_stops_the_session(self):
+        attempts = []
+
+        def capture(*args, **kwargs):
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                raise RuntimeError("AUDCLNT_E_DEVICE_INVALIDATED")
+            return None
+
+        stop_event, capture_done, errors, threaded = self.run_capture(capture)
+        self.assertFalse(threaded.is_alive())
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertFalse(stop_event.is_set())
+        self.assertTrue(capture_done.is_set())
+        self.assertTrue(errors.empty())
+
+    def test_no_audio_from_any_source_stops_the_session_with_the_real_cause(self):
+        def capture(*args, **kwargs):
+            raise windows_audio.NoAudioSourcesError("sin dispositivos")
+
+        stop_event, capture_done, errors, threaded = self.run_capture(capture)
+        self.assertFalse(threaded.is_alive())
+        self.assertTrue(stop_event.is_set())
+        self.assertTrue(capture_done.is_set())
+        self.assertEqual(str(errors.get_nowait()), "sin dispositivos")
+
+
 class ListDevicesTests(unittest.TestCase):
     @staticmethod
     def device(name, kind):
