@@ -1,0 +1,66 @@
+name: macOS installer
+
+# Builds the macOS .dmg on a real macOS runner. Cross-bundling from Windows or Linux is not supported.
+# Runs on the same tags as the Windows workflow and attaches the .dmg to that tag's release.
+# The native audio helper (ScreenCaptureKit) is compiled on the runner: it is not committed.
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    name: Build DMG (Apple Silicon)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: app/src-tauri
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Compile the native audio helper
+        # Bundled by tauri.macos.conf.json from macos/.build; the build fails without it.
+        working-directory: .
+        run: bash macos/build_audio_capture.sh
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build the DMG
+        # Ad-hoc signed (signingIdentity "-"): not notarized, so Gatekeeper asks the first time.
+        run: cargo tauri build --bundles dmg --target aarch64-apple-darwin
+
+      - name: List the DMG
+        if: always()
+        working-directory: .
+        run: find target/aarch64-apple-darwin/release/bundle/dmg -name "*.dmg" -exec ls -lh {} \;
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: meeting-transcriber-macos
+          if-no-files-found: error
+          path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+
+      - name: Publish the DMG on the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Meeting Transcriber ${{ github.ref_name }}
+          files: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
