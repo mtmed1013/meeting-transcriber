@@ -24,19 +24,6 @@ from transcription_engines import create_transcriber, resolve_engine
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(PROJECT_DIR, ".env"))
-LOG_FILE = os.path.expanduser("~/Library/Logs/meeting-transcriber.log")
-
-
-def _write_log(message):
-    """Write diagnostics without making logging failures stop transcription."""
-    try:
-        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as log_file:
-            log_file.write(
-                f"[{datetime.now().isoformat(timespec='seconds')}] {message}\n"
-            )
-    except OSError:
-        pass
 
 
 def _env_bool(name, default=True):
@@ -670,7 +657,6 @@ def _mac_audio_stderr(process, stop_event, error_queue):
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
-            _write_log(f"capturador macOS: {line}")
             if line == "MEETING_AUDIO_READY":
                 print("🔊 Captura de ScreenCaptureKit iniciada")
             elif line == "MEETING_AUDIO_MIC_ENABLED":
@@ -1290,27 +1276,10 @@ def main_macos(file_path):
     if not error_queue.empty():
         error = error_queue.get()
         message = f"No se pudo capturar audio del sistema macOS + micrófono: {error}"
-        _write_log(f"ERROR: {message}")
+        emit_gui_event("error", message=message)
         print(f"❌ {message}")
-        # main() emits the GUI error event and reports the failure upward
-        raise RuntimeError(message)
 
 def main():
-    if sys.platform == "darwin" and not os.environ.get("MT_OUTPUT_FILE", "").strip():
-        vault_marker = os.path.join(OBSIDIAN_DIR, ".obsidian")
-        if not os.path.isdir(vault_marker):
-            raise RuntimeError(
-                "OBSIDIAN_DIR no apunta a un vault de Obsidian: "
-                f"{OBSIDIAN_DIR}"
-            )
-        if not os.access(OBSIDIAN_DIR, os.W_OK):
-            raise PermissionError(f"No se puede escribir en OBSIDIAN_DIR: {OBSIDIAN_DIR}")
-
-    _write_log(
-        "Inicio: "
-        f"proyecto={PROJECT_DIR}; vault={OBSIDIAN_DIR}; "
-        f"modelo={WHISPER_MODEL}; helper={MAC_AUDIO_HELPER}"
-    )
     file_path = _output_file_path()
     os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
 
@@ -1334,9 +1303,4 @@ def main():
         transcriber.close()
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as error:
-        _write_log(f"ERROR fatal: {error}")
-        print(f"❌ {error}", file=sys.stderr, flush=True)
-        raise
+    main()

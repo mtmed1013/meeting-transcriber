@@ -101,15 +101,6 @@ los modelos. Después puedes iniciar la transcripción con:
 ./start_transcribe.sh
 ```
 
-En macOS, `start_transcribe.sh` ejecuta directamente el capturador desde la
-Terminal, que es la aplicación que debe tener autorizados el micrófono y el
-audio del sistema. El diagnóstico se guarda en:
-`~/Library/Logs/meeting-transcriber.log`.
-
-```bash
-./start_transcribe.sh
-```
-
 `start_transcribe.sh` comprueba las Command Line Tools y compila
 automáticamente, una sola vez, el componente nativo que captura el audio del
 sistema mediante ScreenCaptureKit. Si el permiso se rechazó previamente, macOS
