@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 
-/// SHA-256 of the pinned `whistle.cact`; must match `install_windows.ps1`.
+/// SHA-256 of the pinned `whistle.cact`.
 pub const WHISTLE_SHA256: &str = "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb";
 /// Pinned Hugging Face URL for `whistle.cact`.
 pub const WHISTLE_URL: &str = "https://huggingface.co/Cactus-Compute/whistle/resolve/b358ddadd89b7a713b5aa131f23032d3cca1b251/whistle.cact";
@@ -109,7 +109,7 @@ print("Whistle cargado")
 /// Locations the STT engine needs, resolved once per call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SttPaths {
-    /// Folder holding `meeting_transcriber.py` and `requirements.txt`.
+    /// Folder holding `meeting_transcriber.py` and its helper scripts.
     pub script_dir: PathBuf,
     /// Python interpreter that runs the worker and the engine checks.
     pub python_exe: PathBuf,
@@ -356,8 +356,8 @@ fn stderr_detail(stderr: &[u8], fallback: &str) -> String {
     }
 }
 
-/// Creates the isolated venv when no interpreter exists, installs `requirements.txt`, and then
-/// downloads only the selected engine and model.
+/// Creates the isolated venv when no interpreter exists, installs the pinned STT packages, and
+/// then downloads only the selected engine and model.
 #[tauri::command]
 pub async fn install_selected_stt_model(
     app: AppHandle,
