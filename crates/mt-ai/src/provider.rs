@@ -1,6 +1,7 @@
 //! OpenAI-compatible chat client. Enforces the input budget before any network call and sends
 //! `chat_template_kwargs.enable_thinking` only to loopback endpoints.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -160,8 +161,11 @@ impl OpenAiCompatibleProvider {
             .map_err(|err| AiError::EndpointUnreachable(format!("endpoint inválido: {err}")))?;
         let loopback = is_loopback_host(parsed.host_str());
         let timeout_seconds = config.timeout_seconds.max(1);
+        // Inactivity bounds, not a whole-request deadline: a stream that keeps sending data may run
+        // longer than `timeout_seconds`; only a silent gap of that length (or a connect) aborts it.
         let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_seconds));
+            .connect_timeout(Duration::from_secs(timeout_seconds))
+            .read_timeout(Duration::from_secs(timeout_seconds));
         if loopback {
             builder = builder.no_proxy();
         }
@@ -192,9 +196,9 @@ impl OpenAiCompatibleProvider {
         }
 
         let body = request_body(&self.config, messages, self.loopback);
-        let text = self.post_completion(&body).await?;
+        let reply = self.post_completion(&body).await?;
 
-        let parsed: ChatResponse = serde_json::from_str(&text)
+        let parsed: ChatResponse = serde_json::from_value(reply)
             .map_err(|err| AiError::InvalidResponse(format!("JSON de completions: {err}")))?;
         parsed
             .choices
@@ -249,9 +253,7 @@ impl OpenAiCompatibleProvider {
 
     /// Sends one tool request and splits the assistant message from its finish reason.
     async fn send_tool_request(&self, body: &Value) -> Result<ToolReply, AiError> {
-        let text = self.post_completion(body).await?;
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|err| AiError::InvalidResponse(format!("JSON de completions: {err}")))?;
+        let parsed = self.post_completion(body).await?;
         let message = parsed
             .pointer("/choices/0/message")
             .filter(|message| message.is_object())
@@ -266,27 +268,236 @@ impl OpenAiCompatibleProvider {
         Ok(ToolReply { message, finish_reason })
     }
 
-    /// POSTs `body` to the completions URL and returns the response text of a successful reply.
-    async fn post_completion(&self, body: &Value) -> Result<String, AiError> {
+    /// POSTs `body` and returns the completion in the non-streaming JSON shape, retrying transient
+    /// failures (see [`MAX_ATTEMPTS`]). A final failed attempt returns its own error unchanged.
+    async fn post_completion(&self, body: &Value) -> Result<Value, AiError> {
+        let delays = retry_delays();
+        let mut attempt = 0;
+        loop {
+            match self.post_once(body).await {
+                Ok(reply) => return Ok(reply),
+                Err(Attempt::Fail(err)) => return Err(err),
+                Err(Attempt::Retry(_)) if attempt + 1 < MAX_ATTEMPTS => {
+                    tokio::time::sleep(delays[attempt]).await;
+                    attempt += 1;
+                }
+                Err(Attempt::Retry(err)) => return Err(err),
+            }
+        }
+    }
+
+    /// One HTTP attempt. Reads `text/event-stream` incrementally and accumulates it; any other
+    /// content type is parsed as a full JSON reply.
+    async fn post_once(&self, body: &Value) -> Result<Value, Attempt> {
         let timeout_seconds = self.config.timeout_seconds.max(1);
+        let transport = |err: reqwest::Error| Attempt::Retry(map_reqwest_error(err, timeout_seconds));
         let mut request = self.client.post(&self.completions_url).json(body);
         if !self.config.api_key.is_empty() {
             request = request.bearer_auth(&self.config.api_key);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| map_reqwest_error(err, timeout_seconds))?;
+        let mut response = request.send().await.map_err(transport)?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|err| map_reqwest_error(err, timeout_seconds))?;
+        let is_stream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("text/event-stream"));
         if !status.is_success() {
+            let text = response.text().await.map_err(transport)?;
             let snippet: String = text.chars().take(300).collect();
-            return Err(AiError::RequestFailed(format!("HTTP {}: {snippet}", status.as_u16())));
+            let err = AiError::RequestFailed(format!("HTTP {}: {snippet}", status.as_u16()));
+            return Err(if status.is_server_error() { Attempt::Retry(err) } else { Attempt::Fail(err) });
         }
-        Ok(text)
+        if is_stream {
+            let mut stream = StreamAccumulator::default();
+            while let Some(chunk) = response.chunk().await.map_err(transport)? {
+                stream.push(&chunk).map_err(classify_stream_error)?;
+                if stream.done {
+                    break;
+                }
+            }
+            return stream.finish().map_err(classify_stream_error);
+        }
+        let text = response.text().await.map_err(transport)?;
+        serde_json::from_str(&text).map_err(|err| {
+            Attempt::Fail(AiError::InvalidResponse(format!("JSON de completions: {err}")))
+        })
+    }
+}
+
+/// Outcome of a failed HTTP attempt: `Retry` is transient and may be repeated, `Fail` is final.
+enum Attempt {
+    Retry(AiError),
+    Fail(AiError),
+}
+
+/// A malformed event is a contract error; any other stream failure is transport and retryable.
+fn classify_stream_error(err: AiError) -> Attempt {
+    if matches!(err, AiError::InvalidResponse(_)) {
+        Attempt::Fail(err)
+    } else {
+        Attempt::Retry(err)
+    }
+}
+
+/// Total HTTP attempts per request: the first try plus two retries.
+const MAX_ATTEMPTS: usize = 3;
+
+/// Waits before attempts 2 and 3: exponential backoff of 2 s, then 6 s.
+#[cfg(not(test))]
+const fn retry_delays() -> [Duration; MAX_ATTEMPTS - 1] {
+    [Duration::from_secs(2), Duration::from_secs(6)]
+}
+
+/// Shortened under test so retry tests run fast.
+#[cfg(test)]
+const fn retry_delays() -> [Duration; MAX_ATTEMPTS - 1] {
+    [Duration::from_millis(1); MAX_ATTEMPTS - 1]
+}
+
+/// One tool call being assembled from its indexed fragments.
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+/// Accumulates an SSE chat stream into the same JSON shape a non-streaming reply has.
+#[derive(Default)]
+struct StreamAccumulator {
+    pending: Vec<u8>,
+    content: Option<String>,
+    tool_calls: BTreeMap<u64, PartialToolCall>,
+    finish_reason: Option<String>,
+    bytes: usize,
+    events: usize,
+    done: bool,
+}
+
+impl StreamAccumulator {
+    /// Feeds raw bytes; complete lines are processed, a partial line waits for the next chunk.
+    fn push(&mut self, bytes: &[u8]) -> Result<(), AiError> {
+        if self.done {
+            return Ok(());
+        }
+        self.bytes += bytes.len();
+        self.pending.extend_from_slice(bytes);
+        while let Some(pos) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=pos).collect();
+            self.process_line(&line[..line.len() - 1])?;
+            if self.done {
+                self.pending.clear();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the stream and returns the reply. Ending without `[DONE]` is accepted only when a
+    /// `finish_reason` arrived. A stream with no bytes at all is an invalid response; a stream that
+    /// sent bytes but no usable event is a retryable transport failure.
+    fn finish(mut self) -> Result<Value, AiError> {
+        if !self.done && !self.pending.is_empty() {
+            // A trailing line cut off by the connection is transport loss, not a contract error.
+            let line = std::mem::take(&mut self.pending);
+            self.process_line(&line).map_err(|_| {
+                AiError::RequestFailed("stream cortado a mitad de un evento".to_string())
+            })?;
+        }
+        if !self.done {
+            if self.bytes == 0 {
+                return Err(AiError::InvalidResponse(
+                    "stream vacío: el modelo no envió eventos".to_string(),
+                ));
+            }
+            if self.events == 0 {
+                return Err(AiError::RequestFailed("stream cortado sin eventos".to_string()));
+            }
+            if self.finish_reason.is_none() {
+                return Err(AiError::RequestFailed("stream cortado antes de [DONE]".to_string()));
+            }
+        }
+
+        let mut message = json!({ "role": "assistant", "content": self.content });
+        if !self.tool_calls.is_empty() {
+            let calls: Vec<Value> = self
+                .tool_calls
+                .into_values()
+                .map(|call| {
+                    let kind = if call.kind.is_empty() { "function".to_string() } else { call.kind };
+                    json!({
+                        "id": call.id,
+                        "type": kind,
+                        "function": { "name": call.name, "arguments": call.arguments }
+                    })
+                })
+                .collect();
+            message["tool_calls"] = json!(calls);
+        }
+        Ok(json!({ "choices": [{ "message": message, "finish_reason": self.finish_reason }] }))
+    }
+
+    /// Handles one line: blank lines and `:` comments are skipped, `data:` carries a JSON event.
+    fn process_line(&mut self, raw: &[u8]) -> Result<(), AiError> {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.is_empty() || line.starts_with(b":") {
+            return Ok(());
+        }
+        let Some(payload) = line.strip_prefix(b"data:") else {
+            return Ok(());
+        };
+        let payload = payload.strip_prefix(b" ").unwrap_or(payload);
+        if payload == b"[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let event: Value = serde_json::from_slice(payload)
+            .map_err(|err| AiError::InvalidResponse(format!("evento SSE inválido: {err}")))?;
+        self.events += 1;
+        self.apply(&event);
+        Ok(())
+    }
+
+    /// Merges one parsed event: text content, indexed tool-call fragments, and the finish reason.
+    fn apply(&mut self, event: &Value) {
+        let Some(choice) = event.pointer("/choices/0") else {
+            return;
+        };
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(reason.to_string());
+        }
+        let Some(delta) = choice.get("delta") else {
+            return;
+        };
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            self.content.get_or_insert_with(String::new).push_str(text);
+        }
+        for fragment in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            let index = fragment.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let call = self.tool_calls.entry(index).or_default();
+            if let Some(id) = fragment.get("id").and_then(Value::as_str) {
+                // Set on the first fragment; a later fragment that repeats the same id is ignored,
+                // any other id text is appended in arrival order.
+                if call.id.is_empty() {
+                    call.id = id.to_string();
+                } else if call.id != id {
+                    call.id.push_str(id);
+                }
+            }
+            if let Some(kind) = fragment.get("type").and_then(Value::as_str).filter(|_| call.kind.is_empty()) {
+                call.kind = kind.to_string();
+            }
+            if let Some(function) = fragment.get("function") {
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    call.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    call.arguments.push_str(arguments);
+                }
+            }
+        }
     }
 }
 
@@ -355,7 +566,7 @@ fn tools_request_body(
         "tool_choice": tool_choice,
         "temperature": config.temperature,
         "max_tokens": config.max_output_tokens,
-        "stream": false,
+        "stream": true,
     });
     if let Some(top_p) = config.top_p {
         body["top_p"] = json!(top_p);
@@ -387,7 +598,7 @@ fn request_body(config: &ModelConfig, messages: &[ChatMessage], loopback: bool) 
         repetition_penalty: loopback.then_some(config.repetition_penalty).flatten(),
         presence_penalty: loopback.then_some(config.presence_penalty).flatten(),
         max_tokens: config.max_output_tokens,
-        stream: false,
+        stream: true,
         chat_template_kwargs: (loopback && config.supports_thinking_toggle)
             .then_some(ChatTemplateKwargs { enable_thinking: config.thinking }),
     };
@@ -469,7 +680,7 @@ mod tests {
         let remote = request_body(&config, &messages, false);
         assert!(remote.get("chat_template_kwargs").is_none(), "{remote}");
         assert_eq!(remote["model"], "m");
-        assert_eq!(remote["stream"], false);
+        assert_eq!(remote["stream"], true);
         assert_eq!(remote["max_tokens"], 2560);
         assert_eq!(remote["messages"][0], json!({ "role": "user", "content": "hola" }));
     }
@@ -715,7 +926,7 @@ mod tests {
 
         let remote = tools_request_body(&config, &messages, &tools, choice, false);
         assert!(remote.get("chat_template_kwargs").is_none(), "{remote}");
-        assert_eq!(remote["stream"], false);
+        assert_eq!(remote["stream"], true);
         assert_eq!(remote["max_tokens"], 2560);
     }
 
@@ -820,6 +1031,292 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AiError::ContextOverflow { budget_tokens: 50, .. }), "{err:?}");
+    }
+
+    /// Feeds `body` to the accumulator split at every given byte offset, like network chunks.
+    fn accumulate(body: &str, splits: &[usize]) -> Result<Value, AiError> {
+        let bytes = body.as_bytes();
+        let mut acc = StreamAccumulator::default();
+        let mut start = 0;
+        for &cut in splits.iter().chain(std::iter::once(&bytes.len())) {
+            acc.push(&bytes[start..cut])?;
+            start = cut;
+        }
+        acc.finish()
+    }
+
+    const CONTENT_STREAM: &str = concat!(
+        ": keep-alive\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hola \"}}]}\r\n\r\n",
+        "data:{\"choices\":[{\"delta\":{\"content\":\"mundo\"}}]}\n\n",
+        ": ping\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"x\"},\"finish_reason\":null}],\"usage\":{\"total_tokens\":3}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":null},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[test]
+    fn sse_content_is_accumulated_across_every_chunk_boundary() {
+        // Splitting at every byte offset must give the same reply as one whole chunk.
+        let whole = accumulate(CONTENT_STREAM, &[]).unwrap();
+        assert_eq!(whole["choices"][0]["message"]["content"], "Hola mundo");
+        assert_eq!(whole["choices"][0]["finish_reason"], "stop");
+        for cut in 1..CONTENT_STREAM.len() {
+            let split = accumulate(CONTENT_STREAM, &[cut]).unwrap();
+            assert_eq!(split, whole, "split at byte {cut}");
+        }
+    }
+
+    #[test]
+    fn sse_tool_call_fragments_are_assembled_by_index() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"save_\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"report\",\"arguments\":\"{\\\"title\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"other\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Acta\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let reply = accumulate(body, &[7, 130, 300]).unwrap();
+        let message = &reply["choices"][0]["message"];
+        assert_eq!(message["content"], Value::Null);
+        let calls = message["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "{reply}");
+        assert_eq!(calls[0], json!({
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "save_report", "arguments": "{\"title\":\"Acta\"}" }
+        }));
+        assert_eq!(calls[1]["id"], "call_2");
+        assert_eq!(calls[1]["function"]["arguments"], "{}");
+        assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn sse_stream_without_done_is_accepted_when_finish_reason_arrived() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        let reply = accumulate(body, &[]).unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "ok");
+        assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn sse_stream_cut_before_finish_reason_is_a_retryable_failure() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n";
+        let err = accumulate(body, &[]).unwrap_err();
+        assert!(matches!(err, AiError::RequestFailed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn sse_empty_stream_is_invalid_response() {
+        let err = accumulate("", &[]).unwrap_err();
+        assert!(matches!(err, AiError::InvalidResponse(_)), "{err:?}");
+    }
+
+    #[test]
+    fn sse_stream_with_only_comments_is_a_retryable_failure() {
+        let err = accumulate(": keep-alive\n\n", &[]).unwrap_err();
+        assert!(matches!(err, AiError::RequestFailed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn sse_malformed_event_is_invalid_response() {
+        let err = accumulate("data: {not json}\n\n", &[]).unwrap_err();
+        assert!(matches!(err, AiError::InvalidResponse(_)), "{err:?}");
+    }
+
+    fn sse(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "text/event-stream")
+    }
+
+    #[tokio::test]
+    async fn chat_complete_reads_a_sse_reply_and_sends_stream_true() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "stream": true })))
+            .respond_with(sse(CONTENT_STREAM))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let reply = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap();
+        assert_eq!(reply, "Hola mundo");
+    }
+
+    #[tokio::test]
+    async fn chat_with_tools_reads_a_sse_tool_call_reply() {
+        let server = MockServer::start().await;
+        let first = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_1", "type": "function", "function": { "name": "save_meeting_report", "arguments": "{\"a\":\"" } }] } }] });
+        let last = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "1}" } }] }, "finish_reason": "tool_calls" }] });
+        let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "stream": true })))
+            .respond_with(sse(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let reply = provider
+            .chat_with_tools(&[json!({ "role": "user", "content": "hola" })], &[save_report_tool()], json!("auto"))
+            .await
+            .unwrap();
+        assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(reply.tool_calls()[0]["id"], "call_1");
+        assert_eq!(reply.tool_calls()[0]["function"]["name"], "save_meeting_report");
+        assert_eq!(reply.tool_calls()[0]["function"]["arguments"], "{\"a\":\"1}");
+    }
+
+    #[tokio::test]
+    async fn json_reply_still_parses_when_stream_true_was_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "stream": true })))
+            .respond_with(completion("sin stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let reply = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap();
+        assert_eq!(reply, "sin stream");
+    }
+
+    #[tokio::test]
+    async fn retries_transient_524_then_succeeds_on_the_third_attempt() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(524).set_body_string("error code: 524"))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(sse(CONTENT_STREAM))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let reply = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap();
+        assert_eq!(reply, "Hola mundo");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn client_error_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let err = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap_err();
+        assert!(matches!(&err, AiError::RequestFailed(msg) if msg.starts_with("HTTP 400")), "{err:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persistent_500_fails_with_the_final_attempt_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let err = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap_err();
+        assert!(matches!(&err, AiError::RequestFailed(msg) if msg.contains("HTTP 500: boom")), "{err:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn attempt_that_times_out_is_retried_and_the_next_one_succeeds() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(completion("lento").set_delay(Duration::from_secs(3)))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(sse(CONTENT_STREAM))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(ModelConfig {
+            timeout_seconds: 1,
+            ..config_for(&server)
+        })
+        .unwrap();
+        let reply = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap();
+        assert_eq!(reply, "Hola mundo");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn truncated_stream_is_retried_as_a_whole_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(sse("data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(sse(CONTENT_STREAM))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatibleProvider::new(config_for(&server)).unwrap();
+        let reply = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap();
+        assert_eq!(reply, "Hola mundo");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// Reads one HTTP request (headers and `Content-Length` body) from a raw socket.
+    fn read_http_request(socket: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let headers = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+        let mut body = vec![0u8; length];
+        socket.read_exact(&mut body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_longer_than_the_timeout_succeeds_while_data_keeps_arriving() {
+        // Four content events 300 ms apart take 1.2 s in total, above the 1 s timeout, but no read
+        // is ever silent for 1 s, so the inactivity timeout must not fire.
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_http_request(&mut socket);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            for piece in ["Hola ", "mundo ", "desde ", "SSE"] {
+                let event = json!({ "choices": [{ "delta": { "content": piece } }] });
+                socket.write_all(format!("data: {event}\n\n").as_bytes()).unwrap();
+                socket.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let end = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
+            socket
+                .write_all(format!("data: {end}\n\ndata: [DONE]\n\n").as_bytes())
+                .unwrap();
+        });
+
+        let provider = OpenAiCompatibleProvider::new(ModelConfig {
+            endpoint: format!("http://127.0.0.1:{port}/v1"),
+            model: "test-model".to_string(),
+            timeout_seconds: 1,
+            ..ModelConfig::default()
+        })
+        .unwrap();
+        let reply = provider.chat_complete(&[ChatMessage::user("hola")]).await.unwrap();
+        assert_eq!(reply, "Hola mundo desde SSE");
+        server.join().unwrap();
     }
 
     #[tokio::test]
