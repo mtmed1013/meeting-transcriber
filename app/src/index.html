@@ -364,6 +364,13 @@
               <div class="ui-row">
                 <span class="ui-hint" id="limitsHint"></span>
               </div>
+              <div class="ui-row">
+                <div class="ui-text"><label class="ui-label" for="aiTimeout">Tiempo máximo de espera de la API</label><span class="ui-hint">Segundos que espera cada respuesta de la API externa. Entre 10 y 3600.</span></div>
+                <span class="unit"><input class="ui-input ui-input--num" type="number" id="aiTimeout" min="10" max="3600" step="10" inputmode="numeric" /> s</span>
+              </div>
+              <div class="ui-row">
+                <span class="ui-hint" id="aiTimeoutHint"></span>
+              </div>
             </div>
 
             <h3 class="ui-section-title">Parámetros de generación</h3>
@@ -767,6 +774,8 @@
           updateSamplingVisibility();
           showModelsDir();
           setLimits(v.contextLimitTokens, v.maxOutputTokens);
+          $("aiTimeout").value = numText(v.aiTimeoutSeconds);
+          updateAiTimeoutHint();
           updateAiVisibility();
 
           // Corrections
@@ -825,6 +834,7 @@
             aiRepetitionPenalty: repetition,
             // Clears the stored overrides first (blank or Hugging Face mode), then applies the non-blank ones.
             clearAiSamplingOverrides: useHf || [temperature, topP, topK, repetition].some(function (x) { return x === null; }),
+            aiTimeoutSeconds: parseNum("aiTimeout"),
             contextLimitTokens: parseNum("contextLimit"),
             maxOutputTokens: parseNum("maxOutput"),
             minReportWords: parseNum("minReportWords"),
@@ -1419,6 +1429,20 @@
           return "";
         }
 
+        var AI_TIMEOUT = { min: 10, max: 3600 };
+
+        // Whole seconds within the range the backend accepts; returns the message or "".
+        function aiTimeoutError(seconds) {
+          if (!Number.isInteger(seconds) || seconds < AI_TIMEOUT.min || seconds > AI_TIMEOUT.max) {
+            return "El tiempo de espera debe ser un entero entre 10 y 3600 segundos.";
+          }
+          return "";
+        }
+
+        function updateAiTimeoutHint() {
+          $("aiTimeoutHint").textContent = aiTimeoutError(parseNum("aiTimeout"));
+        }
+
         function setLimits(ctx, out) {
           $("contextLimit").value = ctx;
           $("contextLimitRange").value = ctx;
@@ -1546,6 +1570,10 @@
           var limitProblem = limitsError(parseNum("contextLimit"), parseNum("maxOutput"));
           if (limitProblem) {
             return { tab: "ai", message: limitProblem, focus: $("contextLimit") };
+          }
+          var timeoutProblem = aiTimeoutError(parseNum("aiTimeout"));
+          if (timeoutProblem) {
+            return { tab: "ai", message: timeoutProblem, focus: $("aiTimeout") };
           }
           if (!$("useHfRecommendedConfig").checked) {
             var sampling = samplingProblem();
@@ -1780,6 +1808,8 @@
             refreshModels();
           }
         });
+
+        $("aiTimeout").addEventListener("input", updateAiTimeoutHint);
 
         [["contextLimit", "contextLimitRange"], ["maxOutput", "maxOutputRange"]].forEach(function (pair) {
           var num = $(pair[0]);

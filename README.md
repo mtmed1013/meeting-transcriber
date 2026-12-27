@@ -51,6 +51,7 @@ Desde la pestaña **Inteligencia artificial** puedes activar el post-procesado c
   - Desde la misma pestaña puedes **Probar modelo** (arranca el servidor local y verifica respuesta) o **Eliminar** modelos instalados.
 - **API externa**:
   - Permite conectar cualquier servicio compatible con OpenAI (`/v1/chat/completions`) configurando endpoint, nombre del modelo y API key.
+  - **Timeout de la API** (`ai_timeout_seconds`): segundos que espera cada solicitud a la API externa. Por defecto `120`; rango aceptado `10`–`3600`. Se guarda en `settings.json` y no afecta al runtime local, que usa su propio límite de 600 s.
 
 ## Uso de la aplicación
 

@@ -285,6 +285,7 @@ fn api_model_config(settings: &AppSettings) -> Result<ModelConfig, String> {
         endpoint: endpoint.to_string(),
         api_key: settings.ai_api_key.clone(),
         model: model.to_string(),
+        timeout_seconds: settings.ai_timeout_seconds,
         ..token_limits(settings)
     })
 }
@@ -1202,10 +1203,14 @@ mod tests {
         let api_settings = AppSettings {
             ai_endpoint: "https://api.example.com/v1".to_string(),
             ai_model_name: "gpt-4o-mini".to_string(),
+            ai_timeout_seconds: 900,
             ..AppSettings::default()
         };
         let api_config = api_model_config(&api_settings).unwrap();
-        assert_eq!(api_config.timeout_seconds, 120);
+        assert_eq!(api_config.timeout_seconds, 900);
+        let local_with_custom_api_timeout =
+            local_model_config(&api_settings, &endpoint, &SuggestedModelConfig::default());
+        assert_eq!(local_with_custom_api_timeout.timeout_seconds, 600);
     }
 
     fn hf_settings() -> AppSettings {

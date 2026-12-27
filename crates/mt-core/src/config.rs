@@ -84,6 +84,8 @@ pub struct AppSettings {
     pub ai_endpoint: String,
     pub ai_model_name: String,
     pub ai_api_key: String,
+    /// Timeout in seconds for each request to the remote AI API (the local runtime keeps its own).
+    pub ai_timeout_seconds: u64,
     /// Apply the Hugging Face recommended generation profile when one is available.
     #[serde(default = "default_true")]
     pub use_hf_recommended_config: bool,
@@ -134,6 +136,7 @@ impl Default for AppSettings {
             ai_endpoint: "http://127.0.0.1:8080/v1".to_string(),
             ai_model_name: String::new(),
             ai_api_key: String::new(),
+            ai_timeout_seconds: 120,
             use_hf_recommended_config: true,
             ai_disable_thinking: true,
             ai_temperature: None,
@@ -328,6 +331,7 @@ mod tests {
         assert_eq!(s.ai_endpoint, "http://127.0.0.1:8080/v1");
         assert_eq!(s.ai_model_name, "");
         assert_eq!(s.ai_api_key, "");
+        assert_eq!(s.ai_timeout_seconds, 120);
         assert_eq!(s.context_limit_tokens, 16384);
         assert_eq!(s.max_output_tokens, 2560);
         assert_eq!(s.min_report_words, 50);
@@ -587,6 +591,20 @@ UNKNOWN_KEY=whatever
         assert!(json.contains("\"ai_source\":\"api\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn ai_timeout_defaults_to_120_seconds_and_survives_round_trip() {
+        assert_eq!(AppSettings::default().ai_timeout_seconds, 120);
+
+        let old: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(old.ai_timeout_seconds, 120);
+
+        let mut s = base();
+        s.ai_timeout_seconds = 900;
+        let json = serde_json::to_string(&s).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ai_timeout_seconds, 900);
     }
 
     #[test]
