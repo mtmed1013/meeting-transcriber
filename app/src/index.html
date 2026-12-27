@@ -164,6 +164,7 @@
                 <option value="auto">Automático</option>
                 <option value="whistle">Whistle</option>
                 <option value="whisper">Whisper</option>
+                <option value="qwen3_asr">Qwen3-ASR (0.6B)</option>
               </select>
             </div>
             <div class="ui-row" id="whisperModelRow">
@@ -508,7 +509,7 @@
           done: { label: "Completada", cls: "ui-badge--ok", text: "Sesión guardada.", tone: "ok" },
           error: { label: "Error", cls: "ui-badge--error", text: "Ha ocurrido un error.", tone: "error" }
         };
-        var ENGINE_LABELS = { auto: "Automático", whistle: "Whistle", whisper: "Whisper" };
+        var ENGINE_LABELS = { auto: "Automático", whistle: "Whistle", whisper: "Whisper", qwen3_asr: "Qwen3-ASR (0.6B)" };
         var DEFAULT_SNAPSHOT = {
           phase: "idle",
           elapsedSeconds: 0,
@@ -704,6 +705,8 @@
         // ---------- Session: settings summary ----------
 
         function sttSummary(v) {
+          if (v.sttEngine === "qwen3_asr") return "Qwen3-ASR 0.6B";
+          if (v.sttEngine === "auto" && v.qwen3AsrSupported) return "Automático (Qwen3-ASR)";
           if (v.sttEngine === "whistle") return "Whistle (modelo único)";
           if (v.sttEngine === "auto" && v.whistleSupported) return "Automático (Whistle)";
           var model = v.whisperModel || "small";
@@ -742,6 +745,7 @@
 
           // STT
           $("sttEngine").querySelector('option[value="whistle"]').disabled = !v.whistleSupported;
+          $("sttEngine").querySelector('option[value="qwen3_asr"]').disabled = !v.qwen3AsrSupported;
           $("sttEngine").value = v.sttEngine;
           selectValue($("whisperModel"), v.whisperModel);
           $("speakerMarkers").checked = !!v.speakerMarkers;
@@ -873,20 +877,27 @@
 
         // ---------- STT ----------
 
+        // Qwen3-ASR is active when chosen explicitly, or when Automático resolves to it (Windows x64).
         // Whistle is active when chosen explicitly, or when Automático resolves to it on this machine.
         function effectiveSttEngine() {
           var choice = $("sttEngine").value;
+          if (choice === "qwen3_asr") return "qwen3_asr";
           if (choice === "whistle") return "whistle";
+          if (choice === "auto" && state.view && state.view.qwen3AsrSupported) return "qwen3_asr";
           if (choice === "auto" && state.view && state.view.whistleSupported) return "whistle";
           return "whisper";
         }
 
-        // Whisper-only controls (model size, VAD filter) are hidden while Whistle is active.
+        // Whisper-only controls (model size, VAD filter) are hidden while Whistle or Qwen3-ASR is active.
         function updateSttVisibility() {
-          var isWhistle = effectiveSttEngine() === "whistle";
-          $("whisperModelRow").hidden = isWhistle;
-          $("whisperVadRow").hidden = isWhistle;
-          if (isWhistle) {
+          var engine = effectiveSttEngine();
+          var isWhistle = engine === "whistle";
+          var isQwen = engine === "qwen3_asr";
+          $("whisperModelRow").hidden = isWhistle || isQwen;
+          $("whisperVadRow").hidden = isWhistle || isQwen;
+          if (isQwen) {
+            $("sttEngineHint").textContent = "Qwen3-ASR 0.6B (~1 GB, CPU, sin conexión) se usa en este equipo.";
+          } else if (isWhistle) {
             $("sttEngineHint").textContent = "Whistle usa un único modelo fijo (whistle.cact, 16.9 MB) sin variantes de tamaño.";
           } else if ($("sttEngine").value === "auto") {
             $("sttEngineHint").textContent = "Automático usa Whisper en este equipo.";

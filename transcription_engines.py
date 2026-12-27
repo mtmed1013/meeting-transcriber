@@ -13,6 +13,18 @@ import numpy as np
 SAMPLE_RATE = 16_000
 BLOCK_SECONDS = 30
 WHISTLE_MODEL_FILE = "whistle.cact"
+# Qwen3-ASR 0.6B int8 bundle (sherpa-onnx). Same relative names as the Hugging Face repo
+# csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25; the installer verifies each by SHA-256.
+QWEN3_ASR_DIR = "qwen3-asr-0.6b"
+QWEN3_ASR_FILES = (
+    "conv_frontend.onnx",
+    "encoder.int8.onnx",
+    "decoder.int8.onnx",
+    "tokenizer/vocab.json",
+    "tokenizer/tokenizer_config.json",
+    "tokenizer/merges.txt",
+)
+_QWEN3_ASR_LANGUAGES = {"es": "Spanish", "en": "English"}
 
 
 def model_dir() -> Path:
@@ -26,6 +38,11 @@ def model_dir() -> Path:
 def whistle_model_path() -> Path:
     """Resolved at call time so a MT_MODELS_DIR loaded later (e.g. .env) applies."""
     return model_dir() / WHISTLE_MODEL_FILE
+
+
+def qwen3_asr_model_dir() -> Path:
+    """Qwen3-ASR bundle folder, resolved at call time like whistle_model_path()."""
+    return model_dir() / QWEN3_ASR_DIR
 
 
 # Import-time snapshot kept for existing callers; prefer model_dir()/whistle_model_path().
@@ -63,18 +80,22 @@ def resolve_engine(
     windows_x64 = system in {"windows", "win32"} and machine in {"amd64", "x86_64"}
     macos_arm64 = _is_macos_arm64(system, machine)
     if requested == "auto":
-        if windows_x64 or macos_arm64:
+        if windows_x64:
+            return "qwen3_asr"
+        if macos_arm64:
             return "whistle"
         return "whisper"
 
-    if requested not in {"whisper", "whistle"}:
+    if requested not in {"whisper", "whistle", "qwen3_asr"}:
         raise ValueError(
-            "TRANSCRIPTION_ENGINE debe ser auto, whisper o whistle."
+            "TRANSCRIPTION_ENGINE debe ser auto, whisper, whistle o qwen3_asr."
         )
     if requested == "whistle" and not (windows_x64 or macos_arm64):
         raise RuntimeError(
             "Whistle local está disponible en Windows x64 y macOS Apple Silicon."
         )
+    if requested == "qwen3_asr" and not windows_x64:
+        raise RuntimeError("Qwen3-ASR local está disponible en Windows x64.")
     return requested
 
 
@@ -142,6 +163,57 @@ class WhisperTranscriber:
         pass
 
 
+class Qwen3AsrTranscriber:
+    name = "Qwen3-ASR 0.6B"
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        *,
+        language: str | None,
+        threads: int | None = None,
+    ):
+        if model_path is None:
+            model_path = qwen3_asr_model_dir()
+        for relative in QWEN3_ASR_FILES:
+            _require_model(model_path / relative, "Qwen3-ASR 0.6B")
+
+        try:
+            import sherpa_onnx
+        except ImportError as error:
+            raise RuntimeError(
+                "No está instalado sherpa-onnx en este entorno. "
+                "Vuelve a ejecutar el instalador de esta plataforma."
+            ) from error
+
+        num_threads = threads or max(1, min(4, (os.cpu_count() or 2) // 2))
+        self.language = _QWEN3_ASR_LANGUAGES.get(language) if language else None
+        self.recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=str(model_path / "conv_frontend.onnx"),
+            encoder=str(model_path / "encoder.int8.onnx"),
+            decoder=str(model_path / "decoder.int8.onnx"),
+            tokenizer=str(model_path / "tokenizer"),
+            num_threads=num_threads,
+            sample_rate=SAMPLE_RATE,
+            feature_dim=128,
+            provider="cpu",
+            max_total_len=1024,
+            max_new_tokens=256,
+        )
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        samples = _audio_float32(audio)
+        stream = self.recognizer.create_stream()
+        if self.language is not None:
+            stream.set_option("language", self.language)
+        stream.accept_waveform(SAMPLE_RATE, samples)
+        self.recognizer.decode_stream(stream)
+        return str(stream.result.text).strip()
+
+    def close(self) -> None:
+        pass
+
+
 class WhistleTranscriber:
     name = "Cactus Whistle"
 
@@ -206,6 +278,19 @@ def create_transcriber(
             beam_size=beam_size,
             windows=windows,
         )
+    if engine == "qwen3_asr":
+        try:
+            return Qwen3AsrTranscriber(language=language)
+        except Exception as qwen_error:
+            if requested_engine != "auto" or not windows:
+                raise
+            return _windows_qwen_fallback(
+                qwen_error,
+                language=language,
+                whisper_model=windows_whisper_model,
+                vad_filter=vad_filter,
+                beam_size=beam_size,
+            )
     if engine == "whistle":
         try:
             return WhistleTranscriber(language=language)
@@ -235,3 +320,49 @@ def create_transcriber(
                     "Revisa la instalación de ambos modelos."
                 ) from whisper_error
     raise AssertionError(f"Motor de transcripción sin fábrica: {engine}")
+
+
+def _windows_qwen_fallback(
+    qwen_error: Exception,
+    *,
+    language: str | None,
+    whisper_model: str,
+    vad_filter: bool,
+    beam_size: int,
+) -> TranscriptionEngine:
+    """Auto on Windows when Qwen3-ASR is unavailable: Whistle if its weights exist, else Whisper."""
+    attempts = [f"Qwen3-ASR 0.6B ({type(qwen_error).__name__}: {qwen_error})"]
+    if whistle_model_path().is_file():
+        try:
+            print(
+                "⚠️ Qwen3-ASR no pudo cargarse antes de iniciar "
+                f"({type(qwen_error).__name__}: {qwen_error}). Intentando respaldo Cactus Whistle."
+            )
+            return WhistleTranscriber(language=language)
+        except Exception as whistle_error:
+            attempts.append(
+                f"Cactus Whistle ({type(whistle_error).__name__}: {whistle_error})"
+            )
+    else:
+        attempts.append("Cactus Whistle (modelo no instalado)")
+
+    print(
+        "⚠️ Qwen3-ASR no pudo cargarse antes de iniciar "
+        f"({type(qwen_error).__name__}: {qwen_error}). Intentando respaldo Whisper {whisper_model}."
+    )
+    try:
+        return WhisperTranscriber(
+            whisper_model,
+            language=language,
+            vad_filter=vad_filter,
+            beam_size=beam_size,
+            windows=True,
+        )
+    except Exception as whisper_error:
+        attempts.append(
+            f"Whisper {whisper_model} ({type(whisper_error).__name__}: {whisper_error})"
+        )
+        raise RuntimeError(
+            "No se pudo cargar Qwen3-ASR ni los respaldos: " + "; ".join(attempts) + ". "
+            "Revisa la instalación de los modelos."
+        ) from whisper_error

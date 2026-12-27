@@ -33,9 +33,10 @@ Desde la pestaña **Transcripción (STT)**, al pulsar **Descargar modelo selecci
 3. Instala las dependencias fijadas usando `uv` si está disponible en el sistema, o `pip` como respaldo.
 4. Descarga y verifica el motor y modelo elegidos:
    - **Automático**:
-     - En **macOS Apple Silicon** y **Windows x64** selecciona **Whistle** (`cactus-needle==3.1.0`, modelo único `whistle.cact` de 16.9 MB verificado por SHA-256 + `libneedle`). En macOS Apple Silicon, si Whistle falla al inicializar en modo `Automático`, hace respaldo automático a Faster-Whisper.
+     - En **Windows x64** selecciona **Qwen3-ASR 0.6B** (`qwen3_asr`): modelo int8 de sherpa-onnx (`sherpa-onnx==2.0.4`), ~1.0 GB en 6 archivos verificados por SHA-256 (`conv_frontend.onnx`, `encoder.int8.onnx`, `decoder.int8.onnx`, `tokenizer/vocab.json`, `tokenizer/tokenizer_config.json`, `tokenizer/merges.txt`), inferencia offline en CPU. Se eligió porque Whistle y Whisper small rinden mal en español en Windows. Si el modelo no está instalado, la app cae a Whistle (si su modelo existe) o a Faster-Whisper, con aviso.
+     - En **macOS Apple Silicon** selecciona **Whistle** (`cactus-needle==3.1.0`, modelo único `whistle.cact` de 16.9 MB verificado por SHA-256 + `libneedle`). Si Whistle falla al inicializar en modo `Automático`, hace respaldo automático a Faster-Whisper.
      - En el resto de plataformas (por ejemplo **macOS Intel**) selecciona **Faster-Whisper** (`faster-whisper==1.2.1`, tamaños `tiny`, `base`, `small`, `medium`).
-   - También puedes elegir **Whistle** (en equipos compatibles) o **Whisper** manualmente.
+   - También puedes elegir **Qwen3-ASR (0.6B)** (solo Windows x64), **Whistle** (en equipos compatibles) o **Whisper** manualmente. El valor de configuración para Qwen3-ASR es `qwen3_asr` (`TRANSCRIPTION_ENGINE=qwen3_asr`).
 
 ### 2. Inteligencia artificial local o por API
 

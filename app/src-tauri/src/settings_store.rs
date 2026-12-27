@@ -59,6 +59,11 @@ impl Platform {
     pub fn whistle_supported(&self) -> bool {
         (self.os == "windows" && self.arch == "x86_64") || self.is_apple_silicon()
     }
+
+    /// Mirrors `transcription_engines.py`: Qwen3-ASR (sherpa-onnx) runs on Windows x64 only.
+    pub fn qwen3_asr_supported(&self) -> bool {
+        self.os == "windows" && self.arch == "x86_64"
+    }
 }
 
 /// Current settings plus the file they persist to. Writes go through [`SettingsStore::update`].
@@ -188,6 +193,7 @@ pub struct SettingsView {
     pub platform_os: String,
     pub platform_arch: String,
     pub whistle_supported: bool,
+    pub qwen3_asr_supported: bool,
     pub default_ai_models_dir: String,
 }
 
@@ -232,6 +238,7 @@ impl SettingsView {
             platform_os: platform.os.to_string(),
             platform_arch: platform.arch.to_string(),
             whistle_supported: platform.whistle_supported(),
+            qwen3_asr_supported: platform.qwen3_asr_supported(),
             default_ai_models_dir: path_text(default_ai_models_dir),
         }
     }
@@ -667,6 +674,24 @@ mod tests {
         let intel = view(&AppSettings::default(), MAC_INTEL);
         assert_eq!(intel["recommendedRuntime"], json!("gguf"));
         assert_eq!(intel["whistleSupported"], json!(false));
+    }
+
+    #[test]
+    fn view_reports_qwen3_asr_support_only_on_windows_x64() {
+        let windows = view(&AppSettings::default(), WINDOWS_X64);
+        assert_eq!(windows["qwen3AsrSupported"], json!(true));
+
+        let mac = view(&AppSettings::default(), MAC_ARM);
+        assert_eq!(mac["qwen3AsrSupported"], json!(false));
+
+        let intel = view(&AppSettings::default(), MAC_INTEL);
+        assert_eq!(intel["qwen3AsrSupported"], json!(false));
+
+        let windows_arm = Platform {
+            os: "windows",
+            arch: "aarch64",
+        };
+        assert_eq!(view(&AppSettings::default(), windows_arm)["qwen3AsrSupported"], json!(false));
     }
 
     #[test]

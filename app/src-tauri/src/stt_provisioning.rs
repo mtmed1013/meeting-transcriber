@@ -23,6 +23,39 @@ pub const WHISTLE_SHA256: &str = "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a
 pub const WHISTLE_URL: &str = "https://huggingface.co/Cactus-Compute/whistle/resolve/b358ddadd89b7a713b5aa131f23032d3cca1b251/whistle.cact";
 /// Model file name expected by `transcription_engines.py`.
 pub const WHISTLE_FILE: &str = "whistle.cact";
+/// Hugging Face repository of the Qwen3-ASR 0.6B int8 bundle for sherpa-onnx.
+pub const QWEN3_ASR_REPO: &str = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25";
+/// Pinned revision of [`QWEN3_ASR_REPO`].
+pub const QWEN3_ASR_REVISION: &str = "68818b2313fe77bd06f6a7c5068ff3ef59d02b8a";
+/// Folder under the models directory that holds the bundle; matches `transcription_engines.py`.
+pub const QWEN3_ASR_DIR: &str = "qwen3-asr-0.6b";
+/// Bundle files, relative to [`QWEN3_ASR_DIR`], with their pinned SHA-256.
+pub const QWEN3_ASR_FILES: [(&str, &str); 6] = [
+    (
+        "conv_frontend.onnx",
+        "d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e",
+    ),
+    (
+        "encoder.int8.onnx",
+        "60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9",
+    ),
+    (
+        "decoder.int8.onnx",
+        "4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771",
+    ),
+    (
+        "tokenizer/vocab.json",
+        "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+    ),
+    (
+        "tokenizer/tokenizer_config.json",
+        "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+    ),
+    (
+        "tokenizer/merges.txt",
+        "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+    ),
+];
 
 const PROGRESS_EVENT: &str = "stt-provision-progress";
 const DEV_MARKER: &str = "meeting_transcriber.py";
@@ -160,21 +193,22 @@ struct ProvisionProgress {
     percent: Option<f64>,
 }
 
-/// Maps the requested engine to the one that will run. `auto` picks Whistle on macOS arm64 and
-/// Windows x64, and Whisper elsewhere, as `transcription_engines.resolve_engine` does.
+/// Maps the requested engine to the one that will run. `auto` picks Qwen3-ASR on Windows x64,
+/// Whistle on macOS arm64, and Whisper elsewhere, as `transcription_engines.resolve_engine` does.
 pub fn resolve_effective_engine(engine: SttEngine) -> &'static str {
     match engine {
         SttEngine::Whistle => "whistle",
         SttEngine::Whisper => "whisper",
+        SttEngine::Qwen3Asr => "qwen3_asr",
         SttEngine::Auto => auto_engine(std::env::consts::OS, std::env::consts::ARCH),
     }
 }
 
 fn auto_engine(os: &str, arch: &str) -> &'static str {
-    if matches!((os, arch), ("macos", "aarch64") | ("windows", "x86_64")) {
-        "whistle"
-    } else {
-        "whisper"
+    match (os, arch) {
+        ("windows", "x86_64") => "qwen3_asr",
+        ("macos", "aarch64") => "whistle",
+        _ => "whisper",
     }
 }
 
@@ -398,6 +432,7 @@ pub async fn install_selected_stt_model(
 
     match engine {
         "whistle" => install_whistle(&app, &paths).await?,
+        "qwen3_asr" => install_qwen3_asr(&app, &paths).await?,
         _ => install_whisper(&app, &paths, settings.whisper_model).await?,
     }
 
@@ -427,6 +462,11 @@ fn probe_status(paths: &SttPaths, settings: &AppSettings) -> SttModelStatus {
             whistle_model_sha(&paths.models_dir).as_deref(),
             needle_ready,
         )
+    } else if engine == "qwen3_asr" {
+        let pending = qwen3_asr_pending(&paths.models_dir);
+        let missing: Vec<&str> = pending.iter().map(|(rel, _)| *rel).collect();
+        let sherpa_ready = python_ready && engine_import_ready(&paths.python_exe, engine);
+        qwen3_asr_status(models_dir, python_ready, &missing, sherpa_ready)
     } else {
         let size = whisper_size_name(settings.whisper_model);
         let cached = python_ready
@@ -465,6 +505,47 @@ fn whistle_status(
         python_ready,
         models_dir,
     }
+}
+
+/// Status of the Qwen3-ASR bundle: every file must match its pinned SHA-256 and `sherpa_onnx`
+/// must import. `missing` lists the bundle files that are absent or do not match.
+fn qwen3_asr_status(
+    models_dir: String,
+    python_ready: bool,
+    missing: &[&str],
+    sherpa_ready: bool,
+) -> SttModelStatus {
+    let model_ready = missing.is_empty();
+    let detail = if !python_ready {
+        "Falta el entorno Python del motor STT.".to_string()
+    } else if !model_ready {
+        format!("Faltan o no coinciden con su SHA-256: {}.", missing.join(", "))
+    } else if !sherpa_ready {
+        "Falta sherpa-onnx en el entorno Python.".to_string()
+    } else {
+        "Qwen3-ASR 0.6B listo.".to_string()
+    };
+    SttModelStatus {
+        installed: python_ready && model_ready && sherpa_ready,
+        engine: "qwen3_asr",
+        model_label: "Qwen3-ASR 0.6B".to_string(),
+        detail,
+        python_ready,
+        models_dir,
+    }
+}
+
+/// Bundle files that are absent or whose SHA-256 differs from the pin, with their pinned hash.
+fn qwen3_asr_pending(models_dir: &Path) -> Vec<(&'static str, &'static str)> {
+    let bundle = models_dir.join(QWEN3_ASR_DIR);
+    QWEN3_ASR_FILES
+        .iter()
+        .copied()
+        .filter(|&(rel, sha)| {
+            let path = bundle.join(rel);
+            !(path.is_file() && sha256_of(&path).is_ok_and(|actual| actual.eq_ignore_ascii_case(sha)))
+        })
+        .collect()
 }
 
 fn whisper_status(
@@ -523,6 +604,8 @@ fn engine_import_ready(python: &Path, engine: &str) -> bool {
             &[],
             &[("NEEDLE_TELEMETRY", "0"), ("DO_NOT_TRACK", "1")],
         )
+    } else if engine == "qwen3_asr" {
+        python_check(python, "import sherpa_onnx", &[], &[])
     } else {
         python_check(python, "import faster_whisper", &[], &[])
     }
@@ -697,6 +780,9 @@ fn venv_site_packages(runtime_dir: &Path) -> PathBuf {
         .join("site-packages")
 }
 
+/// Pinned sherpa-onnx wheel for Qwen3-ASR (latest release shipping Windows x64 wheels).
+pub const SHERPA_ONNX_PACKAGE: &str = "sherpa-onnx==2.0.4";
+
 /// Packages the selected engine needs, plus `librosa` for speaker markers. The other engine's
 /// package is left out, and `soundcard` is added only on Windows.
 pub fn packages_for_engine(engine: &str, speaker_markers: bool, windows: bool) -> Vec<&'static str> {
@@ -707,6 +793,7 @@ pub fn packages_for_engine(engine: &str, speaker_markers: bool, windows: bool) -
     match engine {
         "whistle" => packages.push("cactus-needle==3.1.0"),
         "whisper" => packages.push("faster-whisper==1.2.1"),
+        "qwen3_asr" => packages.push(SHERPA_ONNX_PACKAGE),
         _ => {}
     }
     if speaker_markers {
@@ -827,6 +914,72 @@ fn needle_engine_ready(python: &Path) -> bool {
         &[],
         &[("NEEDLE_TELEMETRY", "0"), ("DO_NOT_TRACK", "1")],
     )
+}
+
+/// Downloads every Qwen3-ASR bundle file that is missing or fails its pinned SHA-256, one file at
+/// a time. Each file is verified before it is renamed into place.
+async fn install_qwen3_asr(app: &AppHandle, paths: &SttPaths) -> Result<(), String> {
+    let models_dir = paths.models_dir.clone();
+    let pending = blocking(move || Ok(qwen3_asr_pending(&models_dir))).await?;
+    let bundle = paths.models_dir.join(QWEN3_ASR_DIR);
+    for (rel, sha) in pending {
+        let url = format!("https://huggingface.co/{QWEN3_ASR_REPO}/resolve/{QWEN3_ASR_REVISION}/{rel}");
+        emit_progress(
+            app,
+            "qwen3_asr_download",
+            &format!("Descargando Qwen3-ASR: {rel}…"),
+            Some(60.0),
+        );
+        download_verified(&url, &bundle.join(rel), sha).await?;
+    }
+    Ok(())
+}
+
+/// Streams `url` to a temporary file beside `dest`, checks its size and SHA-256 against the pin,
+/// then renames it into place. The temporary file is removed on any failure.
+async fn download_verified(url: &str, dest: &Path, sha256: &str) -> Result<(), String> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(io_error)?;
+    let name = dest.file_name().and_then(OsStr::to_str).unwrap_or("model");
+    let temp = parent.join(format!("{name}.{}.download", unique_suffix()));
+    let result = fetch_verified(url, &temp, sha256)
+        .await
+        .and_then(|()| fs::rename(&temp, dest).map_err(io_error));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+async fn fetch_verified(url: &str, dest: &Path, sha256: &str) -> Result<(), String> {
+    let mut response = reqwest::get(url)
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("No se pudo descargar {url}: {e}"))?;
+    let expected_len = response.content_length();
+    let mut file = File::create(dest).map_err(io_error)?;
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Descarga interrumpida ({url}): {e}"))?
+    {
+        hasher.update(&chunk);
+        file.write_all(&chunk).map_err(io_error)?;
+        received += chunk.len() as u64;
+    }
+    file.flush().map_err(io_error)?;
+    drop(file);
+
+    if expected_len.is_some_and(|len| len != received) {
+        return Err(format!("Descarga incompleta de {url}: {received} bytes."));
+    }
+    let actual = to_hex(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(sha256) {
+        return Err(format!("La verificación SHA-256 de {url} falló (obtenido {actual})."));
+    }
+    Ok(())
 }
 
 async fn install_whisper(app: &AppHandle, paths: &SttPaths, size: WhisperSize) -> Result<(), String> {
@@ -1192,9 +1345,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_selects_whistle_only_on_macos_arm64_and_windows_x64() {
+    fn auto_selects_qwen3_on_windows_x64_whistle_on_macos_arm64_and_whisper_elsewhere() {
+        assert_eq!(auto_engine("windows", "x86_64"), "qwen3_asr");
         assert_eq!(auto_engine("macos", "aarch64"), "whistle");
-        assert_eq!(auto_engine("windows", "x86_64"), "whistle");
         assert_eq!(auto_engine("macos", "x86_64"), "whisper");
         assert_eq!(auto_engine("windows", "aarch64"), "whisper");
         assert_eq!(auto_engine("linux", "x86_64"), "whisper");
@@ -1204,6 +1357,54 @@ mod tests {
     fn explicit_engine_choice_is_kept() {
         assert_eq!(resolve_effective_engine(SttEngine::Whisper), "whisper");
         assert_eq!(resolve_effective_engine(SttEngine::Whistle), "whistle");
+        assert_eq!(resolve_effective_engine(SttEngine::Qwen3Asr), "qwen3_asr");
+    }
+
+    #[test]
+    fn packages_for_qwen_pin_sherpa_onnx_and_skip_the_other_engines() {
+        let packages = packages_for_engine("qwen3_asr", false, true);
+        assert!(packages.contains(&SHERPA_ONNX_PACKAGE));
+        assert!(packages.contains(&"sherpa-onnx==2.0.4"));
+        assert!(packages.iter().all(|p| !p.starts_with("faster-whisper")));
+        assert!(packages.iter().all(|p| !p.starts_with("cactus-needle")));
+        assert!(packages.contains(&"soundcard==0.4.6"));
+    }
+
+    #[test]
+    fn qwen_status_requires_every_file_and_a_working_sherpa_import() {
+        let ready = qwen3_asr_status("m".into(), true, &[], true);
+        assert!(ready.installed);
+        assert_eq!(ready.engine, "qwen3_asr");
+        assert_eq!(ready.model_label, "Qwen3-ASR 0.6B");
+
+        let missing_file = qwen3_asr_status("m".into(), true, &["encoder.int8.onnx"], true);
+        assert!(!missing_file.installed);
+        assert!(missing_file.detail.contains("encoder.int8.onnx"));
+
+        let no_sherpa = qwen3_asr_status("m".into(), true, &[], false);
+        assert!(!no_sherpa.installed);
+        assert!(no_sherpa.detail.contains("sherpa-onnx"));
+
+        let no_python = qwen3_asr_status("m".into(), false, &[], false);
+        assert!(!no_python.installed);
+        assert!(!no_python.python_ready);
+    }
+
+    #[test]
+    fn qwen_pending_lists_every_file_when_the_bundle_is_absent() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pending = qwen3_asr_pending(scratch.path());
+        assert_eq!(pending.len(), QWEN3_ASR_FILES.len());
+        assert!(pending.iter().any(|(rel, _)| *rel == "tokenizer/merges.txt"));
+    }
+
+    #[test]
+    fn qwen_bundle_pins_six_files_with_full_sha256() {
+        assert_eq!(QWEN3_ASR_FILES.len(), 6);
+        for (rel, sha) in QWEN3_ASR_FILES {
+            assert_eq!(sha.len(), 64, "{rel}");
+            assert!(sha.chars().all(|c| c.is_ascii_hexdigit()), "{rel}");
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 /// Smallest buffer the Windows recorder accepts; matches the legacy `max(0.2, ...)` clamp.
 const MIN_WINDOWS_BUFFER_SECONDS: f64 = 0.2;
 
-/// Speech-to-text engine selection. `Auto` picks Whistle where it is supported, else Whisper.
+/// Speech-to-text engine selection. `Auto` picks Qwen3-ASR on Windows x64, Whistle on Apple
+/// Silicon, and Whisper elsewhere.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SttEngine {
@@ -16,6 +17,9 @@ pub enum SttEngine {
     Auto,
     Whistle,
     Whisper,
+    /// Qwen3-ASR 0.6B int8 through sherpa-onnx; Windows x64 only.
+    #[serde(rename = "qwen3_asr")]
+    Qwen3Asr,
 }
 
 /// Whisper model size.
@@ -278,6 +282,7 @@ fn parse_engine(value: &str) -> Option<SttEngine> {
         "auto" => Some(SttEngine::Auto),
         "whisper" => Some(SttEngine::Whisper),
         "whistle" => Some(SttEngine::Whistle),
+        "qwen3_asr" => Some(SttEngine::Qwen3Asr),
         _ => None,
     }
 }
@@ -375,6 +380,7 @@ mod tests {
             ("auto", SttEngine::Auto),
             ("WHISPER", SttEngine::Whisper),
             (" Whistle ", SttEngine::Whistle),
+            ("QWEN3_ASR", SttEngine::Qwen3Asr),
         ] {
             let mut s = base();
             import_dotenv(&format!("TRANSCRIPTION_ENGINE={raw}\n"), &mut s);
@@ -577,7 +583,7 @@ UNKNOWN_KEY=whatever
     #[test]
     fn settings_round_trip_through_json_with_lowercase_enum_names() {
         let mut s = base();
-        s.stt_engine = SttEngine::Whistle;
+        s.stt_engine = SttEngine::Qwen3Asr;
         s.ai_source = AiSource::Api;
         s.theme = ThemeMode::Light;
         s.corrections = vec![CorrectionRule {
@@ -587,7 +593,7 @@ UNKNOWN_KEY=whatever
             whole_word: true,
         }];
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"stt_engine\":\"whistle\""), "{json}");
+        assert!(json.contains("\"stt_engine\":\"qwen3_asr\""), "{json}");
         assert!(json.contains("\"ai_source\":\"api\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
