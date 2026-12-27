@@ -33,8 +33,7 @@
     "resources": {
       "../../meeting_transcriber.py": "meeting_transcriber.py",
       "../../transcription_engines.py": "transcription_engines.py",
-      "../../windows_audio.py": "windows_audio.py",
-      "../../requirements.txt": "requirements.txt"
+      "../../windows_audio.py": "windows_audio.py"
     },
     "macOS": {
       "minimumSystemVersion": "13.0",

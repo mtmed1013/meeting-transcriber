@@ -485,6 +485,7 @@ html, body {
 .session-value { min-width: 0; text-align: right; overflow-wrap: anywhere; }
 .session-notice ol { margin: 6px 0 0; padding-left: 18px; }
 .session-notice .ui-notice__details[open] > .ui-notice__summary::before { transform: rotate(90deg); }
+.ui-actions--between { justify-content: space-between; width: 100%; }
 
 /* ---------- Motion ---------- */
 @media (prefers-reduced-motion: reduce) {

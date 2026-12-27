@@ -91,7 +91,7 @@
             </div>
             <div class="ui-row ui-row--stack">
               <div class="ui-progress" id="analyzeProgress" aria-hidden="true" hidden><div id="analyzeProgressBar"></div></div>
-              <div class="ui-actions" style="justify-content: space-between; width: 100%;">
+              <div class="ui-actions ui-actions--between">
                 <span class="ui-status" id="analyzeStatus" role="status" aria-live="polite"></span>
                 <button class="ui-btn" type="button" id="analyzeOpen" hidden>Abrir nota</button>
               </div>
@@ -164,6 +164,7 @@
                 <option value="auto">Automático</option>
                 <option value="whistle">Whistle</option>
                 <option value="whisper">Whisper</option>
+                <option value="qwen3_asr">Qwen3-ASR (0.6B)</option>
               </select>
             </div>
             <div class="ui-row" id="whisperModelRow">
@@ -364,6 +365,13 @@
               <div class="ui-row">
                 <span class="ui-hint" id="limitsHint"></span>
               </div>
+              <div class="ui-row">
+                <div class="ui-text"><label class="ui-label" for="aiTimeout">Tiempo máximo de espera de la API</label><span class="ui-hint">Segundos que espera cada respuesta de la API externa. Entre 10 y 3600.</span></div>
+                <span class="unit"><input class="ui-input ui-input--num" type="number" id="aiTimeout" min="10" max="3600" step="10" inputmode="numeric" /> s</span>
+              </div>
+              <div class="ui-row">
+                <span class="ui-hint" id="aiTimeoutHint"></span>
+              </div>
             </div>
 
             <h3 class="ui-section-title">Parámetros de generación</h3>
@@ -501,7 +509,7 @@
           done: { label: "Completada", cls: "ui-badge--ok", text: "Sesión guardada.", tone: "ok" },
           error: { label: "Error", cls: "ui-badge--error", text: "Ha ocurrido un error.", tone: "error" }
         };
-        var ENGINE_LABELS = { auto: "Automático", whistle: "Whistle", whisper: "Whisper" };
+        var ENGINE_LABELS = { auto: "Automático", whistle: "Whistle", whisper: "Whisper", qwen3_asr: "Qwen3-ASR (0.6B)" };
         var DEFAULT_SNAPSHOT = {
           phase: "idle",
           elapsedSeconds: 0,
@@ -697,6 +705,8 @@
         // ---------- Session: settings summary ----------
 
         function sttSummary(v) {
+          if (v.sttEngine === "qwen3_asr") return "Qwen3-ASR 0.6B";
+          if (v.sttEngine === "auto" && v.qwen3AsrSupported) return "Automático (Qwen3-ASR)";
           if (v.sttEngine === "whistle") return "Whistle (modelo único)";
           if (v.sttEngine === "auto" && v.whistleSupported) return "Automático (Whistle)";
           var model = v.whisperModel || "small";
@@ -735,6 +745,7 @@
 
           // STT
           $("sttEngine").querySelector('option[value="whistle"]').disabled = !v.whistleSupported;
+          $("sttEngine").querySelector('option[value="qwen3_asr"]').disabled = !v.qwen3AsrSupported;
           $("sttEngine").value = v.sttEngine;
           selectValue($("whisperModel"), v.whisperModel);
           $("speakerMarkers").checked = !!v.speakerMarkers;
@@ -767,6 +778,8 @@
           updateSamplingVisibility();
           showModelsDir();
           setLimits(v.contextLimitTokens, v.maxOutputTokens);
+          $("aiTimeout").value = numText(v.aiTimeoutSeconds);
+          updateAiTimeoutHint();
           updateAiVisibility();
 
           // Corrections
@@ -825,6 +838,7 @@
             aiRepetitionPenalty: repetition,
             // Clears the stored overrides first (blank or Hugging Face mode), then applies the non-blank ones.
             clearAiSamplingOverrides: useHf || [temperature, topP, topK, repetition].some(function (x) { return x === null; }),
+            aiTimeoutSeconds: parseNum("aiTimeout"),
             contextLimitTokens: parseNum("contextLimit"),
             maxOutputTokens: parseNum("maxOutput"),
             minReportWords: parseNum("minReportWords"),
@@ -863,20 +877,27 @@
 
         // ---------- STT ----------
 
+        // Qwen3-ASR is active when chosen explicitly, or when Automático resolves to it (Windows x64).
         // Whistle is active when chosen explicitly, or when Automático resolves to it on this machine.
         function effectiveSttEngine() {
           var choice = $("sttEngine").value;
+          if (choice === "qwen3_asr") return "qwen3_asr";
           if (choice === "whistle") return "whistle";
+          if (choice === "auto" && state.view && state.view.qwen3AsrSupported) return "qwen3_asr";
           if (choice === "auto" && state.view && state.view.whistleSupported) return "whistle";
           return "whisper";
         }
 
-        // Whisper-only controls (model size, VAD filter) are hidden while Whistle is active.
+        // Whisper-only controls (model size, VAD filter) are hidden while Whistle or Qwen3-ASR is active.
         function updateSttVisibility() {
-          var isWhistle = effectiveSttEngine() === "whistle";
-          $("whisperModelRow").hidden = isWhistle;
-          $("whisperVadRow").hidden = isWhistle;
-          if (isWhistle) {
+          var engine = effectiveSttEngine();
+          var isWhistle = engine === "whistle";
+          var isQwen = engine === "qwen3_asr";
+          $("whisperModelRow").hidden = isWhistle || isQwen;
+          $("whisperVadRow").hidden = isWhistle || isQwen;
+          if (isQwen) {
+            $("sttEngineHint").textContent = "Qwen3-ASR 0.6B (~1 GB, CPU, sin conexión) se usa en este equipo.";
+          } else if (isWhistle) {
             $("sttEngineHint").textContent = "Whistle usa un único modelo fijo (whistle.cact, 16.9 MB) sin variantes de tamaño.";
           } else if ($("sttEngine").value === "auto") {
             $("sttEngineHint").textContent = "Automático usa Whisper en este equipo.";
@@ -1419,6 +1440,20 @@
           return "";
         }
 
+        var AI_TIMEOUT = { min: 10, max: 3600 };
+
+        // Whole seconds within the range the backend accepts; returns the message or "".
+        function aiTimeoutError(seconds) {
+          if (!Number.isInteger(seconds) || seconds < AI_TIMEOUT.min || seconds > AI_TIMEOUT.max) {
+            return "El tiempo de espera debe ser un entero entre 10 y 3600 segundos.";
+          }
+          return "";
+        }
+
+        function updateAiTimeoutHint() {
+          $("aiTimeoutHint").textContent = aiTimeoutError(parseNum("aiTimeout"));
+        }
+
         function setLimits(ctx, out) {
           $("contextLimit").value = ctx;
           $("contextLimitRange").value = ctx;
@@ -1546,6 +1581,10 @@
           var limitProblem = limitsError(parseNum("contextLimit"), parseNum("maxOutput"));
           if (limitProblem) {
             return { tab: "ai", message: limitProblem, focus: $("contextLimit") };
+          }
+          var timeoutProblem = aiTimeoutError(parseNum("aiTimeout"));
+          if (timeoutProblem) {
+            return { tab: "ai", message: timeoutProblem, focus: $("aiTimeout") };
           }
           if (!$("useHfRecommendedConfig").checked) {
             var sampling = samplingProblem();
@@ -1780,6 +1819,8 @@
             refreshModels();
           }
         });
+
+        $("aiTimeout").addEventListener("input", updateAiTimeoutHint);
 
         [["contextLimit", "contextLimitRange"], ["maxOutput", "maxOutputRange"]].forEach(function (pair) {
           var num = $(pair[0]);

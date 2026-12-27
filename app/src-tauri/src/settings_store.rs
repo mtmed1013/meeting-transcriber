@@ -24,6 +24,8 @@ const DOTENV_FILE: &str = ".env";
 const AI_MODELS_DIR: &str = "ai-models";
 /// Smallest buffer the Windows recorder accepts (same clamp as `import_dotenv`).
 const MIN_WINDOWS_BUFFER_SECONDS: f64 = 0.2;
+/// Accepted range for the remote AI API request timeout, in seconds.
+const AI_TIMEOUT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 10..=3600;
 
 /// OS and CPU architecture names, as reported by `std::env::consts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,11 @@ impl Platform {
     /// Mirrors `transcription_engines.py`: Whistle runs on Windows x64 and Apple Silicon macOS.
     pub fn whistle_supported(&self) -> bool {
         (self.os == "windows" && self.arch == "x86_64") || self.is_apple_silicon()
+    }
+
+    /// Mirrors `transcription_engines.py`: Qwen3-ASR (sherpa-onnx) runs on Windows x64 only.
+    pub fn qwen3_asr_supported(&self) -> bool {
+        self.os == "windows" && self.arch == "x86_64"
     }
 }
 
@@ -167,6 +174,7 @@ pub struct SettingsView {
     pub ai_endpoint: String,
     pub ai_model_name: String,
     pub ai_api_key_configured: bool,
+    pub ai_timeout_seconds: u64,
     pub use_hf_recommended_config: bool,
     pub ai_disable_thinking: bool,
     pub ai_temperature: Option<f32>,
@@ -185,6 +193,7 @@ pub struct SettingsView {
     pub platform_os: String,
     pub platform_arch: String,
     pub whistle_supported: bool,
+    pub qwen3_asr_supported: bool,
     pub default_ai_models_dir: String,
 }
 
@@ -210,6 +219,7 @@ impl SettingsView {
             ai_endpoint: settings.ai_endpoint.clone(),
             ai_model_name: settings.ai_model_name.clone(),
             ai_api_key_configured: !settings.ai_api_key.is_empty(),
+            ai_timeout_seconds: settings.ai_timeout_seconds,
             use_hf_recommended_config: settings.use_hf_recommended_config,
             ai_disable_thinking: settings.ai_disable_thinking,
             ai_temperature: settings.ai_temperature,
@@ -228,6 +238,7 @@ impl SettingsView {
             platform_os: platform.os.to_string(),
             platform_arch: platform.arch.to_string(),
             whistle_supported: platform.whistle_supported(),
+            qwen3_asr_supported: platform.qwen3_asr_supported(),
             default_ai_models_dir: path_text(default_ai_models_dir),
         }
     }
@@ -260,6 +271,7 @@ pub struct SettingsUpdate {
     pub ai_model_name: Option<String>,
     pub ai_api_key: Option<String>,
     pub clear_ai_api_key: bool,
+    pub ai_timeout_seconds: Option<u64>,
     pub use_hf_recommended_config: Option<bool>,
     pub ai_disable_thinking: Option<bool>,
     pub ai_temperature: Option<f32>,
@@ -353,6 +365,9 @@ impl SettingsUpdate {
         }
         if let Some(value) = self.ai_repetition_penalty {
             next.ai_repetition_penalty = Some(repetition_penalty(value)?);
+        }
+        if let Some(value) = self.ai_timeout_seconds {
+            next.ai_timeout_seconds = ai_timeout_seconds(value)?;
         }
         if let Some(value) = self.use_hf_recommended_config {
             next.use_hf_recommended_config = value;
@@ -540,6 +555,18 @@ fn non_negative(name: &str, value: f64) -> Result<f64, String> {
     }
 }
 
+fn ai_timeout_seconds(value: u64) -> Result<u64, String> {
+    if AI_TIMEOUT_SECONDS_RANGE.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "aiTimeoutSeconds debe ser un entero entre {} y {} segundos.",
+            AI_TIMEOUT_SECONDS_RANGE.start(),
+            AI_TIMEOUT_SECONDS_RANGE.end()
+        ))
+    }
+}
+
 fn temperature(value: f32) -> Result<f32, String> {
     if value.is_finite() && (0.0..=2.0).contains(&value) {
         Ok(value)
@@ -650,6 +677,24 @@ mod tests {
     }
 
     #[test]
+    fn view_reports_qwen3_asr_support_only_on_windows_x64() {
+        let windows = view(&AppSettings::default(), WINDOWS_X64);
+        assert_eq!(windows["qwen3AsrSupported"], json!(true));
+
+        let mac = view(&AppSettings::default(), MAC_ARM);
+        assert_eq!(mac["qwen3AsrSupported"], json!(false));
+
+        let intel = view(&AppSettings::default(), MAC_INTEL);
+        assert_eq!(intel["qwen3AsrSupported"], json!(false));
+
+        let windows_arm = Platform {
+            os: "windows",
+            arch: "aarch64",
+        };
+        assert_eq!(view(&AppSettings::default(), windows_arm)["qwen3AsrSupported"], json!(false));
+    }
+
+    #[test]
     fn update_without_a_new_key_keeps_the_saved_key() {
         let current = with_key("saved");
         let blank = update(json!({ "aiApiKey": "", "theme": "dark" }))
@@ -694,6 +739,38 @@ mod tests {
             .apply(&current)
             .unwrap();
         assert_eq!(clamped.windows_buffer_seconds, 0.2);
+    }
+
+    #[test]
+    fn update_accepts_ai_timeout_bounds_and_rejects_values_outside_them() {
+        let current = AppSettings::default();
+        for accepted in [10_u64, 120, 3600] {
+            let next = update(json!({ "aiTimeoutSeconds": accepted }))
+                .apply(&current)
+                .unwrap();
+            assert_eq!(next.ai_timeout_seconds, accepted);
+        }
+
+        for rejected in [0_u64, 9, 3601] {
+            let err = update(json!({ "aiTimeoutSeconds": rejected }))
+                .apply(&current)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                "aiTimeoutSeconds debe ser un entero entre 10 y 3600 segundos."
+            );
+            assert_eq!(current.ai_timeout_seconds, 120);
+        }
+    }
+
+    #[test]
+    fn view_reports_the_ai_timeout() {
+        let settings = AppSettings {
+            ai_timeout_seconds: 900,
+            ..AppSettings::default()
+        };
+        let view = view(&settings, MAC_ARM);
+        assert_eq!(view["aiTimeoutSeconds"], json!(900));
     }
 
     #[test]

@@ -227,6 +227,7 @@ fn engine_setting(engine: SttEngine) -> &'static str {
         SttEngine::Auto => "auto",
         SttEngine::Whisper => "whisper",
         SttEngine::Whistle => "whistle",
+        SttEngine::Qwen3Asr => "qwen3_asr",
     }
 }
 
@@ -550,7 +551,7 @@ mod tests {
     #[test]
     fn worker_env_passes_the_selected_settings_and_the_raw_engine() {
         let settings = AppSettings {
-            stt_engine: SttEngine::Whistle,
+            stt_engine: SttEngine::Qwen3Asr,
             whisper_model: mt_core::WhisperSize::Medium,
             speaker_markers: true,
             whisper_vad_filter: false,
@@ -568,7 +569,7 @@ mod tests {
 
         let env: std::collections::HashMap<_, _> = worker_env(&settings, &paths).into_iter().collect();
         assert_eq!(env["OBSIDIAN_DIR"], "/vault");
-        assert_eq!(env["TRANSCRIPTION_ENGINE"], "whistle");
+        assert_eq!(env["TRANSCRIPTION_ENGINE"], "qwen3_asr");
         assert_eq!(env["WHISPER_MODEL"], "medium");
         assert_eq!(env["WINDOWS_WHISPER_MODEL"], "medium");
         assert_eq!(env["TRANSCRIPTION_LANGUAGE"], "en");

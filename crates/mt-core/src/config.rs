@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 /// Smallest buffer the Windows recorder accepts; matches the legacy `max(0.2, ...)` clamp.
 const MIN_WINDOWS_BUFFER_SECONDS: f64 = 0.2;
 
-/// Speech-to-text engine selection. `Auto` picks Whistle where it is supported, else Whisper.
+/// Speech-to-text engine selection. `Auto` picks Qwen3-ASR on Windows x64, Whistle on Apple
+/// Silicon, and Whisper elsewhere.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SttEngine {
@@ -16,6 +17,9 @@ pub enum SttEngine {
     Auto,
     Whistle,
     Whisper,
+    /// Qwen3-ASR 0.6B int8 through sherpa-onnx; Windows x64 only.
+    #[serde(rename = "qwen3_asr")]
+    Qwen3Asr,
 }
 
 /// Whisper model size.
@@ -84,6 +88,8 @@ pub struct AppSettings {
     pub ai_endpoint: String,
     pub ai_model_name: String,
     pub ai_api_key: String,
+    /// Timeout in seconds for each request to the remote AI API (the local runtime keeps its own).
+    pub ai_timeout_seconds: u64,
     /// Apply the Hugging Face recommended generation profile when one is available.
     #[serde(default = "default_true")]
     pub use_hf_recommended_config: bool,
@@ -134,6 +140,7 @@ impl Default for AppSettings {
             ai_endpoint: "http://127.0.0.1:8080/v1".to_string(),
             ai_model_name: String::new(),
             ai_api_key: String::new(),
+            ai_timeout_seconds: 120,
             use_hf_recommended_config: true,
             ai_disable_thinking: true,
             ai_temperature: None,
@@ -275,6 +282,7 @@ fn parse_engine(value: &str) -> Option<SttEngine> {
         "auto" => Some(SttEngine::Auto),
         "whisper" => Some(SttEngine::Whisper),
         "whistle" => Some(SttEngine::Whistle),
+        "qwen3_asr" => Some(SttEngine::Qwen3Asr),
         _ => None,
     }
 }
@@ -328,6 +336,7 @@ mod tests {
         assert_eq!(s.ai_endpoint, "http://127.0.0.1:8080/v1");
         assert_eq!(s.ai_model_name, "");
         assert_eq!(s.ai_api_key, "");
+        assert_eq!(s.ai_timeout_seconds, 120);
         assert_eq!(s.context_limit_tokens, 16384);
         assert_eq!(s.max_output_tokens, 2560);
         assert_eq!(s.min_report_words, 50);
@@ -371,6 +380,7 @@ mod tests {
             ("auto", SttEngine::Auto),
             ("WHISPER", SttEngine::Whisper),
             (" Whistle ", SttEngine::Whistle),
+            ("QWEN3_ASR", SttEngine::Qwen3Asr),
         ] {
             let mut s = base();
             import_dotenv(&format!("TRANSCRIPTION_ENGINE={raw}\n"), &mut s);
@@ -573,7 +583,7 @@ UNKNOWN_KEY=whatever
     #[test]
     fn settings_round_trip_through_json_with_lowercase_enum_names() {
         let mut s = base();
-        s.stt_engine = SttEngine::Whistle;
+        s.stt_engine = SttEngine::Qwen3Asr;
         s.ai_source = AiSource::Api;
         s.theme = ThemeMode::Light;
         s.corrections = vec![CorrectionRule {
@@ -583,10 +593,24 @@ UNKNOWN_KEY=whatever
             whole_word: true,
         }];
         let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"stt_engine\":\"whistle\""), "{json}");
+        assert!(json.contains("\"stt_engine\":\"qwen3_asr\""), "{json}");
         assert!(json.contains("\"ai_source\":\"api\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn ai_timeout_defaults_to_120_seconds_and_survives_round_trip() {
+        assert_eq!(AppSettings::default().ai_timeout_seconds, 120);
+
+        let old: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(old.ai_timeout_seconds, 120);
+
+        let mut s = base();
+        s.ai_timeout_seconds = 900;
+        let json = serde_json::to_string(&s).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ai_timeout_seconds, 900);
     }
 
     #[test]
