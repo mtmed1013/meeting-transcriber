@@ -1,279 +1,152 @@
 # Meeting Transcriber
 
-Transcripción local de reuniones y guardado de notas en Obsidian.
+Aplicación de escritorio instalable (Tauri v2 + Rust) para macOS y Windows que graba audio del sistema y micrófono localmente, transcribe reuniones offline, guarda notas en Markdown/Obsidian, permite analizar notas existentes (`.md` o `.txt`) y genera reportes estructurados con IA local o mediante una API compatible con OpenAI.
 
-## Motor local por plataforma
+## Instalación y primeros pasos
 
-`TRANSCRIPTION_ENGINE=auto` selecciona el motor principal según el equipo:
+### Instaladores disponibles
 
-| Plataforma | Motor predeterminado |
-| --- | --- |
-| Windows x64 | Cactus Whistle mediante Needle CPU (Whisper Small como respaldo) |
-| macOS Apple Silicon | Cactus Whistle mediante Needle CPU (Whisper Small como respaldo) |
-| macOS Intel | Whisper Small |
+- **macOS** (macOS 13.0 o superior): paquete `.app` e imagen `.dmg` (`Meeting Transcriber.app` / `Meeting Transcriber_<version>_<arch>.dmg`).
+- **Windows** (Windows x64): instaladores `.msi` y `.exe` (NSIS).
 
-Define `TRANSCRIPTION_ENGINE=whisper` para usar Faster-Whisper en cualquiera
-de las dos plataformas, o `whistle` en Windows x64 y macOS Apple Silicon. En
-macOS Apple Silicon, `auto` cambia a Whisper Small antes de iniciar la captura
-si Whistle no puede cargarse; muestra una advertencia. No cambia de motor
-durante una reunión. Un motor incompatible falla con un mensaje.
+### Qué incluye el instalador y qué se instala desde la app
 
-`TRANSCRIPTION_LANGUAGE=es` fija español. Whistle también admite `auto`.
-Whisper conserva sus opciones actuales de VAD y beam size. Por compatibilidad,
-si falta `TRANSCRIPTION_LANGUAGE`, se sigue leyendo `WHISPER_LANGUAGE` de
-instalaciones anteriores.
+El instalador empaqueta únicamente la aplicación de escritorio Tauri, los scripts de captura/transcripción (`meeting_transcriber.py`, `transcription_engines.py`, `windows_audio.py`) y, en macOS, el capturador nativo `MeetingTranscriberAudio.app`.
 
-Whistle usa únicamente `whistle.cact` mediante Needle CPU; no descarga
-`needle3.cact`. En macOS Apple Silicon se prepara el runtime nativo de Needle y
-el modelo durante la instalación. Whisper Small también queda listo como
-respaldo. Ambos motores se ejecutan localmente; el audio de las reuniones nunca
-se envía a un servicio externo.
+**No** incluye Python, `uv`, `llama-server` ni modelos de transcripción o IA: todo el runtime y los modelos se descargan, verifican y gestionan desde la propia aplicación ya instalada.
 
-En macOS, el motor seleccionado transcribe bloques de 30 segundos y guarda cada
-resultado en la nota de Obsidian. El audio se mantiene en memoria; no se crean
-WAV temporales. Al detener con `Ctrl+C`, se procesa también el bloque parcial
-pendiente. Como con cualquier captura sin persistencia de audio, un cierre
-inesperado puede perder el bloque que todavía no alcanzó a transcribirse.
+### Requisitos previos y permisos del sistema
 
-## Instalación en macOS
+- **Python del sistema**: necesario para que la app cree su entorno aislado de transcripción (`>= 3.10` para STT; `>= 3.11` para `mlx-lm` en Apple Silicon; se recomiendan versiones `3.11–3.14`).
+  - En **Windows**, debe ser una instalación real de Python (la app descarta automáticamente los alias de Microsoft Store en `\WindowsApps\`).
+- **Permisos en macOS**: al iniciar una grabación, macOS solicitará permisos de **Micrófono** y **Grabación de pantalla** (necesario para capturar el audio del sistema mediante `ScreenCaptureKit`; la captura nativa de micrófono requiere macOS 15 o superior).
+- **Audio en Windows**: captura audio del sistema (WASAPI loopback) y micrófono, con selector de dispositivos y buffer configurable desde la app.
 
-La forma recomendada es hacer doble clic en `install_macos.command`. El
-instalador:
+## Aprovisionamiento desde la aplicación (runtimes y modelos)
 
-- comprueba las Xcode Command Line Tools y, si faltan, abre el instalador de
-  Apple y espera a que termine;
-- crea el entorno virtual e instala las dependencias;
-- crea `.env` solo si todavía no existe;
-- migra motores antiguos Canary/Nemotron a `auto` y `WHISPER_MODEL=medium` a
-  `small` en un `.env` existente, conservando la ruta y demás valores;
-- en Apple Silicon descarga y verifica `whistle.cact`, prepara Needle y prueba
-  que Whistle cargue localmente;
-- descarga y prepara Whisper Small como respaldo local;
-- elimina del directorio local `models/` los pesos/temporales antiguos de
-  Canary y Nemotron;
-- compila el capturador nativo de audio del sistema;
-- comprueba el permiso de macOS para capturar el audio del sistema.
+### 1. Transcripción (STT)
 
-Durante esa última comprobación, macOS puede solicitar permiso. El instalador
-solo consulta el acceso; no inicia una grabación ni guarda audio. Acepta el
-permiso para la aplicación que macOS identifica en el aviso (normalmente
-Terminal si abriste `install_macos.command`). Si ofrece la opción, puedes
-permitir solo audio.
+Desde la pestaña **Transcripción (STT)**, al pulsar **Descargar modelo seleccionado**, la aplicación:
 
-La instalación de las Command Line Tools no puede hacerse de forma silenciosa:
-macOS mostrará una ventana donde debes aceptar y posiblemente autorizar con una
-cuenta administradora. Si cancelas esa ventana, vuelve a ejecutar el instalador
-cuando quieras continuar. También necesitas tener Python 3 instalado; el
-instalador no lo descarga automáticamente.
+1. Detecta una instalación compatible de Python en el equipo.
+2. Crea un entorno virtual aislado en `<app_local_data_dir>/python-runtime` (o reutiliza `<repo>/venv` en un checkout de desarrollo).
+3. Instala las dependencias fijadas usando `uv` si está disponible en el sistema, o `pip` como respaldo.
+4. Descarga y verifica el motor y modelo elegidos:
+   - **Automático**:
+     - En **macOS Apple Silicon** y **Windows x64** selecciona **Whistle** (`cactus-needle==3.1.0`, modelo único `whistle.cact` de 16.9 MB verificado por SHA-256 + `libneedle`). En macOS Apple Silicon, si Whistle falla al inicializar en modo `Automático`, hace respaldo automático a Faster-Whisper.
+     - En el resto de plataformas (por ejemplo **macOS Intel**) selecciona **Faster-Whisper** (`faster-whisper==1.2.1`, tamaños `tiny`, `base`, `small`, `medium`).
+   - También puedes elegir **Whistle** (en equipos compatibles) o **Whisper** manualmente.
 
-Después de la instalación, puedes ejecutar `start_transcribe.sh` manualmente o
-usarlo desde tu Shortcut de Apple.
+### 2. Inteligencia artificial local o por API
 
-## Ejecución en macOS
+Desde la pestaña **Inteligencia artificial** puedes activar el post-procesado con IA y elegir entre **Local** o **API**:
 
-La ruta de Obsidian, el motor y el idioma se configuran mediante variables de
-entorno. Copia `.env.example` a `.env` y ajusta sus valores:
+- **Runtime local**:
+  - **macOS Apple Silicon (`aarch64`)**: la app descarga `uv` oficial (verificado por SHA-256) en `<app_local_data_dir>/mlx/bin/uv` y crea un entorno aislado con `mlx-lm`, con botones para **Instalar runtime** y **Actualizar runtime** desde PyPI.
+  - **Windows (`x64` / `arm64`) y macOS Intel (`x64`)**: la app descarga `llama-server` desde los releases oficiales de `ggml-org/llama.cpp` en `<app_local_data_dir>/llama/` (o usa `llama-server` si ya está en `PATH`).
+- **Modelos desde Hugging Face**:
+  - En **Descargar de Hugging Face** pega `usuario/modelo` o la URL del repositorio (no requiere cuenta).
+  - Antes de descargar, la app inspecciona el soporte de tool calling, la memoria RAM/VRAM y el espacio en disco (`Cabe`, `Justo` o `No cabe`), y permite elegir la cuantización GGUF cuando aplica.
+  - La descarga es reanudable, verifica tamaño y SHA-256, y guarda el modelo en `<app_local_data_dir>/ai-models` (carpeta configurable).
+  - Desde la misma pestaña puedes **Probar modelo** (arranca el servidor local y verifica respuesta) o **Eliminar** modelos instalados.
+- **API externa**:
+  - Permite conectar cualquier servicio compatible con OpenAI (`/v1/chat/completions`) configurando endpoint, nombre del modelo y API key.
 
-```bash
-cp .env.example .env
-```
+## Uso de la aplicación
 
-Ejemplo:
+La interfaz se organiza en cinco pestañas y un icono en la bandeja del sistema:
 
-```env
-OBSIDIAN_DIR=/Users/TU_USUARIO/Library/Mobile Documents/iCloud~md~obsidian/Documents/Obsidian
-TRANSCRIPTION_ENGINE=auto
-TRANSCRIPTION_LANGUAGE=es
-WHISPER_MODEL=small
-```
+1. **Sesión**:
+   - Muestra el resumen de configuración activa (motor STT, carpeta de salida y estado de IA), temporizador y bloques guardados en vivo.
+   - Controles de sesión: **Iniciar transcripción** / **Detener y guardar**, **Abrir nota** y **Re-analizar con IA** al finalizar.
+   - **Analizar una nota existente**: permite seleccionar cualquier archivo `.md` o `.txt` ya transcrito y generar su reporte con IA.
+   - Incluye el aviso legal y de consentimiento para los participantes.
+2. **General y salida**:
+   - **Carpeta de salida** (por defecto el vault de Obsidian de la plataforma).
+   - **Idioma de transcripción** (`Español`, `Inglés`, `Automático`) e **Idioma del reporte** (`Español`, `Inglés`).
+   - **Tema** (`Sistema`, `Oscuro`, `Claro`).
+   - **Importar .env heredado**: migra la configuración de un archivo `.env` de versiones anteriores.
+3. **Transcripción (STT)**:
+   - Selección de motor (`Automático`, `Whistle`, `Whisper`), tamaño de Whisper y descarga/estado del modelo.
+   - **Marcar cambios de hablante** (`librosa`) y **Filtro de voz (VAD)** para Whisper.
+   - Ajustes por plataforma: ganancias de audio del sistema y micrófono en **macOS**; selector de micrófono, altavoz/salida del sistema y buffer (`>= 0.2 s`) en **Windows**.
+4. **Inteligencia artificial**:
+   - Activar/desactivar IA, fuente (`Local` / `API`), gestión de runtime y modelos Hugging Face.
+   - **Tamaño de contexto** (`2048–131072` tokens) y **Máximo de respuesta** (`128–16384` tokens).
+   - **Usar configuración sugerida de Hugging Face**, **Desactivar modo thinking para tool calling** y overrides manuales (`Temperatura`, `Top P`, `Top K`, `Penalización de repetición`).
+5. **Correcciones y reporte**:
+   - **Mínimo de palabras en la transcripción** (por defecto `50`; por debajo de ese umbral guarda un aviso sin llamar a la IA) y **Reemplazar informe existente**.
+   - **Reglas de corrección** ordenadas (buscar/reemplazar con opciones de mayúsculas y palabra completa).
+   - **Skill de análisis (`meeting-report-analyst`)**: instrucciones editables con botón **Restablecer skill por defecto**.
 
-`WHISPER_MODEL` configura Whisper en macOS; Windows usa
-`WINDOWS_WHISPER_MODEL`. Ambos usan `small` por defecto como respaldo. En Mac
-`tiny` también puede configurarse si se prefiere reducir aún más el tamaño frente
-a la precisión. El instalador conserva la ruta de Obsidian y los demás valores
-del `.env`; migra `medium` a `small`.
+### Bandeja del sistema
 
-Para preparar también el motor y sus pesos locales, ejecuta una vez
-`install_macos.command`. Instalar solo las dependencias con `pip` no descarga
-los modelos. Después puedes iniciar la transcripción con:
+El icono en la bandeja del sistema ofrece **Mostrar sesión**, **Configuración** y **Salir**. Cerrar la ventana principal oculta la aplicación en segundo plano; al elegir **Salir** se detienen el worker de transcripción y el servidor local de IA.
 
-```bash
-./start_transcribe.sh
-```
+## Almacenamiento en disco
 
-`start_transcribe.sh` comprueba las Command Line Tools y compila
-automáticamente, una sola vez, el componente nativo que captura el audio del
-sistema mediante ScreenCaptureKit. Si el permiso se rechazó previamente, macOS
-no volverá a mostrar la solicitud automáticamente: habilita la aplicación que
-macOS asocia con la captura en `Ajustes del Sistema > Privacidad y seguridad >
-Grabación de pantalla y del audio del sistema`, y luego reinicia esa aplicación
-antes de volver a ejecutar el transcriptor. El micrófono continúa siendo un
-permiso independiente y puede solicitarse al iniciar una transcripción.
+- **Configuración**: `settings.json` en el directorio de configuración de la aplicación.
+- **Runtimes y modelos gestionados por la app** (bajo `<app_local_data_dir>`):
+  - `python-runtime/`: entorno virtual Python aislado para STT.
+  - `stt-models/`: modelos STT descargados (por ejemplo `whistle.cact`).
+  - `mlx/`: binario `uv` y versiones de `mlx-lm` (macOS Apple Silicon).
+  - `llama/`: binario `llama-server` y librerías compartidas (Windows / macOS Intel).
+  - `ai-models/`: modelos GGUF/MLX descargados desde Hugging Face (carpeta configurable).
+- **Notas y reportes**: en la carpeta configurada en **General y salida** (por defecto el vault de Obsidian de la plataforma).
 
-En macOS 15 o superior, el capturador nativo recibe en el mismo flujo el audio
-de todo el sistema y el micrófono. Esto evita desincronizaciones entre dos
-relojes de audio y funciona tanto con los altavoces como con audífonos. En
-macOS 13–14 se conserva el fallback que captura el micrófono con el dispositivo
-predeterminado. En ambos casos no se requiere BlackHole.
+## Arquitectura del repositorio
 
-También significa que notificaciones, música u otros sonidos reproducidos
-durante la reunión pueden entrar en la transcripción. El mezclador conserva
-audio de una fuente aunque la otra tenga un retraso breve y registra los huecos
-que deba rellenar.
+- **`app/`**: interfaz web (`app/src/`) y backend Tauri (`app/src-tauri/`).
+- **`crates/`**:
+  - `mt-core`: configuración (`AppSettings`), reglas de corrección, conteo de palabras y renderizado/reemplazo atómico de reportes (`meeting-report-analyst`).
+  - `mt-models`: inspección de repositorios Hugging Face, evaluación de memoria/tool-calling y descarga reanudable con verificación SHA-256.
+  - `mt-ai`: cliente OpenAI-compatible, presupuesto de tokens, gestión del servidor local (`llama-server` / `mlx_lm`) y análisis map-reduce con progreso determinístico.
+- **Motor de captura y transcripción (`meeting_transcriber.py`, `transcription_engines.py`, `windows_audio.py`)**: empaquetado dentro de la app y ejecutado en el entorno Python aislado gestionado desde la interfaz.
+- **`macos/MeetingTranscriberAudio/`**: capturador nativo de audio del sistema y micrófono en macOS (`ScreenCaptureKit`).
 
-Los paquetes nativos se alinean con su marca de presentación de CoreMedia,
-no con la hora de llegada del callback: macOS puede entregarlos en ráfagas.
-Usar la hora de llegada superpondría paquetes y recortaría el audio del sistema.
-Tras actualizar el capturador, detén y vuelve a iniciar la transcripción; una
-sesión abierta continúa usando el binario anterior.
+## Compilación e instaladores
 
-La captura nativa necesita Xcode Command Line Tools. Si no usas el instalador,
-puedes iniciar su instalación manualmente con:
+### macOS (`.app` y `.dmg`)
+
+Requisitos: Xcode Command Line Tools, Rust (`cargo`) y `tauri-cli` (`cargo install tauri-cli --version "^2"`).
 
 ```bash
-xcode-select --install
+./scripts/build-macos.sh
 ```
 
-En macOS, el audio combinado se entrega a la cola en memoria y el motor activo
-procesa bloques de ~30 segundos. Cada bloque reconocido se escribe en la nota
-antes de continuar; no se generan archivos WAV en disco. `Ctrl+C` detiene la
-captura y hace que macOS transcriba el último bloque parcial antes de cerrar la
-nota.
+Genera `target/release/bundle/macos/Meeting Transcriber.app` y `target/release/bundle/dmg/Meeting Transcriber_<version>_<arch>.dmg` (por ejemplo `Meeting Transcriber_0.1.0_aarch64.dmg` con `cargo tauri build`, o `_arm64.dmg` si usa el respaldo con `hdiutil`).
 
-El capturador nativo se ejecuta en una sesión separada para que `Ctrl+C` llegue
-primero al proceso principal. Python detiene primero la entrada de audio y
-consume los paquetes ya recibidos, incluido el último fragmento menor de 20 ms,
-antes de transcribir el bloque pendiente. Durante el cierre muestra el progreso;
-una segunda pulsación acelera el cierre del helper y conserva el audio que ya
-está en memoria. No se reporta como error el código `-2` que corresponde a una
-interrupción voluntaria.
+### Windows (`.msi` y `.exe`)
 
-La primera ejecución también puede solicitar permisos separados para `Grabación
-de pantalla y audio del sistema` y `Micrófono`, porque el capturador nativo es
-un helper independiente. Si el VAD omite voces muy bajas, puedes probar
-`WHISPER_VAD_FILTER=false` en `.env` cuando uses Whisper. Las ganancias
-`MAC_SYSTEM_GAIN` y `MAC_MICROPHONE_GAIN` permiten compensar niveles de captura
-sin modificar el volumen audible del equipo.
-
-Si `.env` de una instalación previa declara Canary o Nemotron como motor, el
-instalador lo migra a `auto` y conserva las demás variables. También cambia
-Whisper Medium a Small para el respaldo, limpia los artefactos locales
-conocidos de Canary/Nemotron y no borra la caché compartida de otros programas.
-El modelo Whistle se publica con licencia Apache-2.0; revisa las licencias de
-modelos y runtimes antes de redistribuirlos.
-
-Si no defines `OBSIDIAN_DIR`, macOS usa la ruta de iCloud de Obsidian y Windows
-usa `~/Documents/Obsidian`.
-
-## Instalación en Windows
-
-Descarga el proyecto en el equipo Windows x64 y haz doble clic en
-`install_windows.bat`. El instalador:
-
-- instala Python 3.12 con `winget` si Python no está disponible;
-- crea el entorno virtual;
-- instala Needle, Faster-Whisper y las dependencias de audio;
-- crea `.env` con la configuración inicial;
-- descarga `whistle.cact`, verifica su SHA-256 y prepara el runtime Needle;
-- descarga y verifica Whisper Small (o el modelo de fallback configurado).
-
-Después de instalar, inicia una reunión haciendo doble clic en
-`start_transcribe.bat`. Puedes cambiar `OBSIDIAN_DIR`, `TRANSCRIPTION_ENGINE` y
-`WINDOWS_WHISPER_MODEL` en `.env` antes de iniciar. En Windows, la aplicación
-combina el micrófono físico con el loopback WASAPI del altavoz predeterminado
-para recibir tu voz y el audio de la reunión o de cualquier otra aplicación. Si
-necesitas seleccionar dispositivos concretos, usa
-`WINDOWS_MICROPHONE` y `WINDOWS_SPEAKER` con parte de sus nombres.
-
-### Windows 11, diademas y audio remoto
-
-Windows usa Whistle como motor predeterminado y `WINDOWS_WHISPER_MODEL=small`
-como respaldo. Define `TRANSCRIPTION_ENGINE=whisper` para usar ese respaldo;
-puedes seleccionar otro tamaño con `WINDOWS_WHISPER_MODEL`. La variable
-Windows tiene prioridad sobre `WHISPER_MODEL`. El instalador conserva un `.env`
-existente y descarga el Whisper Windows seleccionado. El archivo
-`needle3.cact` no se usa ni se descarga.
-
-`TRANSCRIPTION_LANGUAGE=es` fija español en ambos sistemas. Whistle admite
-`auto` si necesitas detección de idioma. Las instalaciones anteriores pueden
-seguir usando `WHISPER_LANGUAGE` como variable de idioma. Los marcadores
-experimentales de hablante están desactivados; `SPEAKER_MARKERS=true` los activa.
-La captura nativa de macOS no cambia.
-
-Para comprobar las fuentes en Windows sin cargar Whisper:
+En Windows x64:
 
 ```powershell
-.\venv\Scripts\python.exe windows_audio.py --check
+.\scripts\build-windows.ps1
 ```
 
-Para ver los nombres exactos de los dispositivos que Windows ofrece (los que
-aparecen en las listas de Configuración):
+Genera `target/release/bundle/msi/*.msi` y `target/release/bundle/nsis/*.exe`.
+
+También se compila automáticamente en GitHub Actions (`.github/workflows/windows.yml`) para `x86_64-pc-windows-msvc` al hacer push a `main`, `feat/**` o tags `v*` (subiendo artefactos desde `target/x86_64-pc-windows-msvc/release/bundle/` y publicando release en tags `v*`).
+
+## Desarrollo y pruebas
+
+```bash
+# Linter y tests Rust
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Tests Python (motor STT, captura de audio y contrato frontend/backend)
+python3 -m unittest discover -s tests
+```
+
+Si trabajas con un entorno virtual local en `venv/`:
+
+```bash
+# macOS / Linux
+venv/bin/python -m unittest discover -s tests
+```
 
 ```powershell
-.\venv\Scripts\python.exe windows_audio.py --list-devices
+# Windows
+venv\Scripts\python.exe -m unittest discover -s tests
 ```
-
-Imprime una línea JSON con `microphones` y `speakers`; vacío significa que la app
-usará el dispositivo predeterminado del sistema.
-
-Habla durante los primeros 15 segundos y reproduce una frase desde Windows
-durante los siguientes 15. Comprueba los picos por fuente; muestras recibidas no
-significan necesariamente sonido audible. La prueba no genera archivos de audio.
-
-La cola conserva el tiempo estimado del audio para las horas de la nota. El reloj
-de muestras no puede adelantarse indefinidamente al reloj real: se regula la
-lectura de dispositivos virtuales y se limita el tramo final. Durante el cierre
-se muestra una estimación basada en la velocidad medida, no un tiempo garantizado.
-
-La captura usa un hilo por fuente, con COM inicializado en cada hilo, WASAPI en
-modo compartido, lecturas de 50 ms y un búfer solicitado de un segundo. Una fuente
-retrasada no bloquea a la otra. El loopback se selecciona por el ID del altavoz,
-evitando confundir entrada y salida cuando ambas se llaman `Audio remoto`.
-
-En equipos locales, el transcriptor prueba primero el micrófono predeterminado.
-Si no puede abrirlo (por ejemplo, una diadema Jabra con un formato que el
-controlador de captura no admite), busca otras entradas y prioriza nombres que
-parezcan micrófonos integrados como `Microphone Array`, Realtek o Intel Smart
-Sound. Indica el dispositivo alternativo en la consola. Si el micrófono
-predeterminado funciona, lo conserva aunque esté silencioso; el silencio por sí
-solo no permite distinguir una reunión en pausa de un fallo del micrófono.
-
-El loopback continúa capturando desde la salida predeterminada (por ejemplo, la
-Jabra), por lo que la transcripción puede combinar el audio de la reunión que
-sale por la diadema con tu voz captada por el micrófono integrado. La voz puede
-sonar más baja o recoger más ruido según la distancia al micrófono. Puedes
-seleccionar manualmente una entrada con `WINDOWS_MICROPHONE`.
-
-En una conexión desde macOS, activa en Windows App la redirección del micrófono
-y del sonido. La reunión y el transcriptor deben ejecutarse en la misma sesión
-de Windows. Las fuentes se reintentan independientemente; la consola muestra el
-tipo y detalle de errores al abrirlas.
-
-La consola distingue carga del modelo, recepción de muestras, silencio o nivel
-bajo y procesamiento del motor seleccionado. Cada 15 segundos muestra
-discontinuidades por fuente y huecos estimados. El aviso
-`data discontinuity in recording` se cuenta
-en ese resumen: indica cortes de captura, no la eliminación de texto ya escrito.
-Si persisten, puedes probar `WINDOWS_BUFFER_SECONDS=2.0`; WASAPI puede ignorar
-el tamaño solicitado. No se utiliza modo exclusivo.
-
-En Windows se transcriben bloques exactos de 30 segundos de audio recibido,
-compatibles con el límite de Whistle. Después de cada bloque se muestra el
-tiempo de procesamiento y los segundos pendientes. Si el retraso crece
-continuamente, el motor no alcanza el ritmo de la reunión: evalúa la carga del
-equipo o selecciona Whisper Small como respaldo.
-`Ctrl+C` detiene la captura y guarda los bloques pendientes antes de finalizar;
-puede tardar si hay una cola acumulada. Las notas tienen nombres únicos y nunca
-sobrescriben una nota existente. No se crean archivos WAV temporales.
-
-La alineación de las fuentes usa tiempos monotónicos estimados: SoundCard no
-expone los timestamps de WASAPI. No recupera audio que RDP no haya entregado.
-Si un controlador queda bloqueado dentro de una lectura, se informa y el cierre
-guarda el audio disponible sin esperar indefinidamente por ese hilo; para esa
-fuente puede ser necesario reiniciar el programa. El texto guardado previamente
-permanece en la nota.
-
-Para validar en tu Windows 11: prueba voces conocidas tanto localmente como por
-RDP, alterna conversación y silencio, desconecta/reconecta la sesión y termina
-con `Ctrl+C`. Comprueba ambas voces, los contadores de cortes y el último texto.
-Las pruebas automatizadas simulan fuentes; no sustituyen esta prueba WASAPI real.
