@@ -478,27 +478,50 @@ impl StreamAccumulator {
             let index = fragment.get("index").and_then(Value::as_u64).unwrap_or(0);
             let call = self.tool_calls.entry(index).or_default();
             if let Some(id) = fragment.get("id").and_then(Value::as_str) {
-                // Set on the first fragment; a later fragment that repeats the same id is ignored,
-                // any other id text is appended in arrival order.
-                if call.id.is_empty() {
-                    call.id = id.to_string();
-                } else if call.id != id {
-                    call.id.push_str(id);
-                }
+                merge_fragment(&mut call.id, id);
             }
             if let Some(kind) = fragment.get("type").and_then(Value::as_str).filter(|_| call.kind.is_empty()) {
                 call.kind = kind.to_string();
             }
             if let Some(function) = fragment.get("function") {
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
-                    call.name.push_str(name);
+                    merge_fragment(&mut call.name, name);
                 }
                 if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                    call.arguments.push_str(arguments);
+                    merge_fragment(&mut call.arguments, arguments);
                 }
             }
         }
     }
+}
+
+/// Merges one streamed tool-call field. Servers send either pure deltas (appended) or cumulative
+/// values that repeat what was already received (replaced or ignored), so both are accepted:
+/// an empty fragment or one equal to / already contained at the start of `current` is a no-op,
+/// a fragment that extends `current` is cumulative and replaces it, anything else is a delta.
+fn merge_fragment(current: &mut String, fragment: &str) {
+    if fragment.is_empty() || fragment == current.as_str() {
+        return;
+    }
+    if current.is_empty() {
+        current.push_str(fragment);
+    } else if fragment.starts_with(current.as_str()) || extends_closed_json(current, fragment) {
+        // Cumulative value that extends what we had: replace it.
+        current.clear();
+        current.push_str(fragment);
+    } else if current.starts_with(fragment) {
+        // Stale or repeated prefix: already accumulated.
+    } else {
+        // Pure delta.
+        current.push_str(fragment);
+    }
+}
+
+/// Whether `fragment` is a cumulative JSON object that continues `current` after its closing
+/// brace was removed, e.g. `{"a":"1"}` then `{"a":"1","b":"2"}`. A plain prefix check misses it.
+fn extends_closed_json(current: &str, fragment: &str) -> bool {
+    let open = current.trim_end_matches('}');
+    current.ends_with('}') && !open.is_empty() && fragment.starts_with(open)
 }
 
 /// Hard ceiling for the one wider retry after a truncated reply.
@@ -1090,6 +1113,140 @@ mod tests {
         assert_eq!(calls[1]["id"], "call_2");
         assert_eq!(calls[1]["function"]["arguments"], "{}");
         assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    /// Builds one SSE event carrying a single tool-call fragment at index 0.
+    fn tool_fragment_event(id: Option<&str>, name: Option<&str>, arguments: Option<&str>) -> String {
+        let mut fragment = json!({ "index": 0 });
+        if let Some(id) = id {
+            fragment["id"] = json!(id);
+        }
+        let mut function = json!({});
+        if let Some(name) = name {
+            function["name"] = json!(name);
+        }
+        if let Some(arguments) = arguments {
+            function["arguments"] = json!(arguments);
+        }
+        fragment["function"] = function;
+        let event = json!({ "choices": [{ "delta": { "tool_calls": [fragment] } }] });
+        format!("data: {event}\n\n")
+    }
+
+    fn single_call(reply: &Value) -> Value {
+        let calls = reply["choices"][0]["message"]["tool_calls"].as_array().expect("tool_calls");
+        assert_eq!(calls.len(), 1, "{reply}");
+        calls[0].clone()
+    }
+
+    #[test]
+    fn sse_tool_name_repeated_in_every_chunk_is_not_doubled() {
+        let body = [
+            tool_fragment_event(Some("call_1"), Some("save_meeting_report"), Some("{\"a\":")),
+            tool_fragment_event(Some("call_1"), Some("save_meeting_report"), Some("\"1\"}")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let reply = accumulate(&body, &[]).unwrap();
+        let call = single_call(&reply);
+        assert_eq!(call["function"]["name"], "save_meeting_report");
+        assert_eq!(call["id"], "call_1");
+        assert_eq!(call["function"]["arguments"], "{\"a\":\"1\"}");
+    }
+
+    #[test]
+    fn sse_cumulative_arguments_end_with_the_last_full_value() {
+        let body = [
+            tool_fragment_event(Some("call_1"), Some("save_meeting_report"), Some("{\"a\":")),
+            tool_fragment_event(None, None, Some("{\"a\":\"1\"}")),
+            tool_fragment_event(None, None, Some("{\"a\":\"1\",\"b\":\"2\"}")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let reply = accumulate(&body, &[]).unwrap();
+        let call = single_call(&reply);
+        assert_eq!(call["function"]["arguments"], "{\"a\":\"1\",\"b\":\"2\"}");
+        let parsed: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, json!({ "a": "1", "b": "2" }));
+    }
+
+    #[test]
+    fn sse_mixed_deltas_then_cumulative_repeat_gives_the_same_arguments() {
+        let body = [
+            tool_fragment_event(Some("call_1"), Some("save_meeting_report"), Some("{\"a\":")),
+            tool_fragment_event(None, None, Some("\"1\"}")),
+            // The server repeats the full value it already has: must not double it.
+            tool_fragment_event(None, None, Some("{\"a\":\"1\"}")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let reply = accumulate(&body, &[]).unwrap();
+        let call = single_call(&reply);
+        assert_eq!(call["function"]["arguments"], "{\"a\":\"1\"}");
+        assert_eq!(call["function"]["name"], "save_meeting_report");
+    }
+
+    #[test]
+    fn sse_identical_repeated_arguments_chunk_is_ignored() {
+        let body = [
+            tool_fragment_event(Some("call_1"), Some("save_meeting_report"), Some("{}")),
+            tool_fragment_event(None, None, Some("{}")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let reply = accumulate(&body, &[]).unwrap();
+        assert_eq!(single_call(&reply)["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn sse_repeated_identical_id_is_kept_once_and_growing_id_is_replaced() {
+        let repeated = [
+            tool_fragment_event(Some("call_1"), None, Some("{")),
+            tool_fragment_event(Some("call_1"), None, Some("}")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(single_call(&accumulate(&repeated, &[]).unwrap())["id"], "call_1");
+
+        let growing = [
+            tool_fragment_event(Some("call"), None, None),
+            tool_fragment_event(Some("call_1"), None, None),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(single_call(&accumulate(&growing, &[]).unwrap())["id"], "call_1");
+    }
+
+    #[test]
+    fn sse_empty_fragments_change_nothing() {
+        let body = [
+            tool_fragment_event(Some("call_1"), Some("save_meeting_report"), Some("{}")),
+            tool_fragment_event(Some(""), Some(""), Some("")),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let reply = accumulate(&body, &[]).unwrap();
+        let call = single_call(&reply);
+        assert_eq!(call["id"], "call_1");
+        assert_eq!(call["function"]["name"], "save_meeting_report");
+        assert_eq!(call["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn merge_fragment_applies_the_five_rules() {
+        let mut current = String::new();
+        merge_fragment(&mut current, "");
+        assert_eq!(current, "");
+        merge_fragment(&mut current, "ab");
+        assert_eq!(current, "ab", "first value is set");
+        merge_fragment(&mut current, "ab");
+        assert_eq!(current, "ab", "identical fragment is ignored");
+        merge_fragment(&mut current, "a");
+        assert_eq!(current, "ab", "stale prefix is ignored");
+        merge_fragment(&mut current, "abc");
+        assert_eq!(current, "abc", "cumulative value replaces");
+        merge_fragment(&mut current, "d");
+        assert_eq!(current, "abcd", "pure delta appends");
     }
 
     #[test]

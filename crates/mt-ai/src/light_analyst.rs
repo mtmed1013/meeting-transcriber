@@ -815,6 +815,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_streamed_save_call_with_repeated_name_and_cumulative_arguments_produces_the_report() {
+        let server = MockServer::start().await;
+        let report = json!({
+            "executive_summary": "- resumen en stream",
+            "key_decisions": "- decision en stream",
+            "topics_and_discussion": "- tema en stream",
+            "action_items": "- accion en stream",
+            "key_questions": "- pregunta en stream",
+            "open_issues": "- pendiente en stream",
+            "important_facts": "- dato en stream"
+        })
+        .to_string();
+        // Cumulative prefixes of the arguments, as a proxy that resends what it already sent would.
+        let cut = |numerator: usize| &report[..report.len() * numerator / 3];
+        let event = |arguments: &str| {
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": SAVE_REPORT_TOOL_NAME, "arguments": arguments}
+            }]}}]})
+            .to_string()
+        };
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            event(cut(1)),
+            event(cut(2)),
+            event(&report),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.into_bytes(), "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let sections = analyze_transcript(&provider(&server), &meeting(), "Spanish", "", None)
+            .await
+            .expect("a streamed save call must produce the report");
+
+        assert_eq!(sections.executive_summary, "- resumen en stream");
+        assert_eq!(sections.key_decisions, "- decision en stream");
+        assert_eq!(sections.topics_and_discussion, "- tema en stream");
+        assert_eq!(sections.action_items, "- accion en stream");
+        assert_eq!(sections.key_questions, "- pregunta en stream");
+        assert_eq!(sections.open_issues, "- pendiente en stream");
+        assert_eq!(sections.important_facts, "- dato en stream");
+    }
+
+    #[tokio::test]
     async fn a_truncated_reply_is_retried_once() {
         let server = MockServer::start().await;
         let seen = serve(
