@@ -1,0 +1,24 @@
+[package]
+name = "mt-stt"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "mt_stt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mt-stt-worker"
+path = "src/main.rs"
+
+[dependencies]
+mt-core = { path = "../mt-core" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hound = "3.5"
+tinyasr = { path = "../../vendor/tinyasr" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
