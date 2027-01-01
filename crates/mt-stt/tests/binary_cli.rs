@@ -10,9 +10,40 @@ fn run_worker(args: &[&str]) -> std::process::Output {
         .expect("spawn mt-stt-worker")
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
-fn without_wav_on_non_macos_prints_usage_to_stderr_and_exits_two_with_no_events() {
+fn both_device_modes_at_once_are_a_usage_error() {
+    let output = run_worker(&["--check", "--list-devices"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--list-devices"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn listing_devices_without_wasapi_prints_the_error_as_json_and_exits_zero() {
+    let output = run_worker(&["--list-devices"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1);
+    let listing: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(listing["microphones"], serde_json::json!([]));
+    assert_eq!(listing["speakers"], serde_json::json!([]));
+    let error = listing["error"].as_str().unwrap();
+    assert!(!error.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn checking_devices_without_wasapi_fails() {
+    let output = run_worker(&["--check"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WASAPI"));
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[test]
+fn without_wav_on_other_platforms_prints_usage_to_stderr_and_exits_two_with_no_events() {
     let output = run_worker(&["--gui-events"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty(), "no JSON events on stdout: {:?}", String::from_utf8_lossy(&output.stdout));
@@ -20,9 +51,9 @@ fn without_wav_on_non_macos_prints_usage_to_stderr_and_exits_two_with_no_events(
     assert!(stderr.contains("--wav"));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
-fn without_wav_on_macos_attempts_live_capture_and_reports_startup_errors() {
+fn without_wav_attempts_live_capture_and_reports_startup_errors() {
     // No models dir -> the engine fails after the loading_engine event; no usage exit.
     let output = run_worker(&["--gui-events", "--models-dir", "/nonexistent-models", "--mac-audio-helper", "/nonexistent-helper"]);
     let stdout = String::from_utf8_lossy(&output.stdout);

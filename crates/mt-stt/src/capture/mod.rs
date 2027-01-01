@@ -1,4 +1,4 @@
-//! Audio capture pipeline: macOS helper framing/mixing (F2) and, later, Windows WASAPI (F3).
+//! Audio capture pipeline: macOS helper framing/mixing and the Windows WASAPI capture.
 //!
 //! The pure pieces (`frame`, `buffer`, `mixer`, `levels`, `live`) are platform-neutral so they
 //! can be unit-tested everywhere; only `helper`/`macos` spawn the native macOS helper.
@@ -11,5 +11,6 @@ pub mod levels;
 pub mod live;
 pub mod macos;
 pub mod mixer;
+pub mod windows;
 
 pub use frame::{CapturePacket, Source};

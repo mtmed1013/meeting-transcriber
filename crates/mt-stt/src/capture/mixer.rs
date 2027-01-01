@@ -97,26 +97,41 @@ fn sanitize(value: f32) -> f32 {
     }
 }
 
-/// Mixer state: both source buffers, the next window start and the coverage counters.
-#[derive(Debug)]
-pub struct Mixer {
+/// Both source buffers plus their coverage counters, shared by the macOS and Windows mixers.
+#[derive(Debug, Default)]
+pub struct SourcePair {
     system: TimestampedAudioBuffer,
     microphone: TimestampedAudioBuffer,
-    next_ns: Option<i64>,
-    gains: MixGains,
     coverage: MixCoverage,
 }
 
-impl Mixer {
-    /// Creates an empty mixer with the given gains.
-    pub fn new(gains: MixGains) -> Self {
-        Self {
-            system: TimestampedAudioBuffer::new(),
-            microphone: TimestampedAudioBuffer::new(),
-            next_ns: None,
-            gains,
-            coverage: MixCoverage::default(),
+impl SourcePair {
+    /// Buffers one packet in the timeline of its source.
+    pub fn push(&mut self, packet: &CapturePacket) {
+        match packet.source {
+            Source::System => self.system.append(packet.start_ns, &packet.samples),
+            Source::Microphone => self.microphone.append(packet.start_ns, &packet.samples),
         }
+    }
+
+    /// Start of the earliest buffered audio of either source.
+    pub fn first_start_ns(&self) -> Option<i64> {
+        [self.system.first_start_ns(), self.microphone.first_start_ns()].into_iter().flatten().min()
+    }
+
+    /// End of the latest buffered audio of either source.
+    pub fn end_ns(&self) -> Option<i64> {
+        self.system.end_ns().max(self.microphone.end_ns())
+    }
+
+    /// Reads `(system, microphone)` aligned at `start_ns`, zero-filling and counting the spans a
+    /// source did not cover. `None` when neither source has audio in the window.
+    pub fn read_window(&mut self, start_ns: i64, frames: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+        let (system, system_covered) = self.system.read_window(start_ns, frames);
+        let (microphone, microphone_covered) = self.microphone.read_window(start_ns, frames);
+        self.coverage.missing_system_frames += frames - system_covered;
+        self.coverage.missing_microphone_frames += frames - microphone_covered;
+        (system_covered > 0 || microphone_covered > 0).then_some((system, microphone))
     }
 
     /// Coverage accumulated so far.
@@ -124,17 +139,40 @@ impl Mixer {
         self.coverage
     }
 
+    /// Returns the accumulated coverage and starts counting again from zero.
+    pub fn take_coverage(&mut self) -> MixCoverage {
+        std::mem::take(&mut self.coverage)
+    }
+}
+
+/// Mixer state: both source buffers, the next window start and the gains.
+#[derive(Debug)]
+pub struct Mixer {
+    sources: SourcePair,
+    next_ns: Option<i64>,
+    gains: MixGains,
+}
+
+impl Mixer {
+    /// Creates an empty mixer with the given gains.
+    pub fn new(gains: MixGains) -> Self {
+        Self {
+            sources: SourcePair::default(),
+            next_ns: None,
+            gains,
+        }
+    }
+
+    /// Coverage accumulated so far.
+    pub fn coverage(&self) -> MixCoverage {
+        self.sources.coverage()
+    }
+
     /// Buffers one source packet; the first packet starts the mixing cursor at the earliest source.
     pub fn push(&mut self, packet: &CapturePacket) {
-        match packet.source {
-            Source::System => self.system.append(packet.start_ns, &packet.samples),
-            Source::Microphone => self.microphone.append(packet.start_ns, &packet.samples),
-        }
+        self.sources.push(packet);
         if self.next_ns.is_none() {
-            self.next_ns = [self.system.first_start_ns(), self.microphone.first_start_ns()]
-                .into_iter()
-                .flatten()
-                .min();
+            self.next_ns = self.sources.first_start_ns();
         }
     }
 
@@ -146,11 +184,7 @@ impl Mixer {
             let mut frames = MIX_FRAMES;
             let mut window_end_ns = next_ns + samples_to_ns(frames);
             if flush_all {
-                let buffer_end_ns = self
-                    .system
-                    .end_ns()
-                    .unwrap_or(next_ns)
-                    .max(self.microphone.end_ns().unwrap_or(next_ns));
+                let buffer_end_ns = self.sources.end_ns().unwrap_or(next_ns);
                 if window_end_ns > buffer_end_ns {
                     if !flush_tail {
                         break;
@@ -167,13 +201,8 @@ impl Mixer {
                 break;
             }
 
-            let (system_audio, system_covered) = self.system.read_window(next_ns, frames);
-            let (microphone_audio, microphone_covered) = self.microphone.read_window(next_ns, frames);
-            self.coverage.missing_system_frames += frames - system_covered;
-            self.coverage.missing_microphone_frames += frames - microphone_covered;
-
-            if system_covered > 0 || microphone_covered > 0 {
-                windows.push(mix_window(&system_audio, &microphone_audio, &self.gains));
+            if let Some((system, microphone)) = self.sources.read_window(next_ns, frames) {
+                windows.push(mix_window(&system, &microphone, &self.gains));
             }
             self.next_ns = Some(window_end_ns);
         }

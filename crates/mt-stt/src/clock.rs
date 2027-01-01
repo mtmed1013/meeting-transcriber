@@ -46,11 +46,9 @@ impl MonoClock for SystemMono {
 
     #[cfg(not(unix))]
     fn now_ns(&self) -> i64 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as i64)
-            .unwrap_or(0)
+        // Wall-clock time would jump with every clock adjustment.
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as i64
     }
 }
 
@@ -66,6 +64,11 @@ impl Clock for SystemClock {
 /// Seconds as f64 for a duration.
 pub fn seconds(duration: Duration) -> f64 {
     duration.as_secs_f64()
+}
+
+/// Nanoseconds in `seconds`, rounded to the nearest integer.
+pub fn seconds_to_ns(seconds: f64) -> i64 {
+    (seconds * 1e9).round() as i64
 }
 
 /// Human-readable log sink (Spanish messages mirror the Python worker).

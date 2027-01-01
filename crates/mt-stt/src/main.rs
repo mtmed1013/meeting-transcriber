@@ -1,20 +1,26 @@
 //! `mt-stt-worker`: worker entry point. Runs the TinyASR engine over `--wav` files (smoke mode)
-//! or, on macOS without `--wav`, over the live ScreenCaptureKit helper.
+//! or, without `--wav`, over the live capture of macOS (ScreenCaptureKit helper) or Windows (WASAPI).
 
 use chrono::Local;
 use mt_stt::capture::helper;
-use mt_stt::capture::live::LiveSession;
+use mt_stt::capture::live::{LOG_FINALIZED, LOG_SAVING_TO_PREFIX, LiveSession};
 use mt_stt::capture::macos::{self, LiveError, LiveRun};
 use mt_stt::capture::mixer::MixGains;
-use mt_stt::cli::{self, Cli};
-#[cfg(not(target_os = "macos"))]
-use mt_stt::cli::USAGE;
+use mt_stt::capture::windows::check::run_check;
+use mt_stt::capture::windows::devices::DeviceNames;
+use mt_stt::capture::windows::listing::{list_devices, listing_json};
+use mt_stt::capture::windows::queue::window_queue;
+use mt_stt::capture::windows::reader::CaptureSettings;
+use mt_stt::capture::windows::threads::{SharedLog, capture, sleep_unless_stopped};
+use mt_stt::capture::windows::{connect, session as windows_session};
+use mt_stt::cli::{self, Cli, DeviceMode, USAGE};
 use mt_stt::clock::{LogSink, SystemClock, SystemMono};
 use mt_stt::config::{WorkerConfig, home_dir};
 use mt_stt::env::EnvLookup;
 use mt_stt::note;
 use mt_stt::protocol::{EventSink, GuiEvent, JsonLineSink, NullSink};
-use mt_stt::session::Platform;
+use mt_stt::session::{FlushDeps, Platform};
+use mt_stt::sigint::{install_sigint_handler, sigint_count};
 use mt_stt::smoke::{SmokeDeps, run_files};
 use mt_stt::speaker::NoSpeakerChanges;
 use mt_stt::stdin_stop::listen_for_stop;
@@ -23,13 +29,12 @@ use mt_stt::tinyasr::{ENGINE_NAME, TinyAsrTranscriber, host_parallelism};
 use mt_stt::transcriber::Transcriber;
 use mt_stt::wav;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Exit code for usage errors.
-#[cfg(not(target_os = "macos"))]
 const EXIT_USAGE: u8 = 2;
 /// Exit code for runtime failures.
 const EXIT_FAILURE: u8 = 1;
@@ -37,6 +42,7 @@ const EXIT_FAILURE: u8 = 1;
 const DEFAULT_MODELS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
 
 /// Human logs: stdout normally, stderr when stdout carries GUI JSON events.
+#[derive(Clone, Copy)]
 struct StdLog {
     to_stderr: bool,
 }
@@ -68,7 +74,7 @@ fn title_entropy() -> u64 {
     hasher.finish()
 }
 
-/// Shared session start: loading event, engine load and note header.
+/// Shared session start: loading event, engine load, note header and ready event.
 fn start_session(
     cli: &Cli,
     env: EnvLookup<'_>,
@@ -92,6 +98,12 @@ fn start_session(
     )
     .map_err(|error| error.to_string())?;
     note::write_header(&note_path, &started).map_err(|error| error.to_string())?;
+    events
+        .emit(&GuiEvent::Ready {
+            file_path: note_path.display().to_string(),
+            engine: transcriber.name().into(),
+        })
+        .map_err(|error| error.to_string())?;
     Ok((transcriber, note_path))
 }
 
@@ -99,12 +111,6 @@ fn start_session(
 fn run_smoke(cli: &Cli, env: EnvLookup<'_>, log: &dyn LogSink, events: &mut dyn EventSink) -> Result<(), String> {
     let config = WorkerConfig::from_env(env, &home_dir(env), cfg!(windows));
     let (transcriber, note_path) = start_session(cli, env, &config, log, events)?;
-    events
-        .emit(&GuiEvent::Ready {
-            file_path: note_path.display().to_string(),
-            engine: transcriber.name().into(),
-        })
-        .map_err(|error| error.to_string())?;
 
     let files = cli
         .wav_paths
@@ -123,19 +129,38 @@ fn run_smoke(cli: &Cli, env: EnvLookup<'_>, log: &dyn LogSink, events: &mut dyn 
     run_files(&files, &note_path, &mut deps).map_err(|error| error.to_string())
 }
 
-/// Outcome of the live run: a capture failure is reported as `error` + `finished`, like Python.
-fn run_live(cli: &Cli, env: EnvLookup<'_>, log: &dyn LogSink, events: &mut dyn EventSink) -> Result<(), String> {
-    let config = WorkerConfig::from_env(env, &home_dir(env), cfg!(windows));
-    let (transcriber, note_path) = start_session(cli, env, &config, log, events)?;
-    events
-        .emit(&GuiEvent::Ready {
-            file_path: note_path.display().to_string(),
-            engine: transcriber.name().into(),
-        })
-        .map_err(|error| error.to_string())?;
-    log.log(&format!("{}{}", macos::LOG_SAVING_TO_PREFIX, note_path.display()));
-    log.log(macos::LOG_CAPTURING_BANNER);
+/// What both live captures need from the session.
+struct LiveInput<'a> {
+    cli: &'a Cli,
+    env: EnvLookup<'a>,
+    config: &'a WorkerConfig,
+    transcriber: &'a dyn Transcriber,
+    note_path: &'a Path,
+    log: StdLog,
+}
 
+/// Runs a live session. A capture failure is reported as `error` + `finished`, like Python.
+fn run_live(cli: &Cli, env: EnvLookup<'_>, log: StdLog, events: &mut dyn EventSink) -> Result<(), String> {
+    let config = WorkerConfig::from_env(env, &home_dir(env), cfg!(windows));
+    let (transcriber, note_path) = start_session(cli, env, &config, &log, events)?;
+    log.log(&format!("{LOG_SAVING_TO_PREFIX}{}", note_path.display()));
+    let input =
+        LiveInput { cli, env, config: &config, transcriber: &transcriber, note_path: &note_path, log };
+    let errors = if cfg!(windows) { capture_windows(&input, events)? } else { capture_macos(&input, events)? };
+    for message in errors {
+        let _ = events.emit(&GuiEvent::Error { message: message.clone() });
+        log.log(&format!("❌ {message}"));
+    }
+    log.log(LOG_FINALIZED);
+    events
+        .emit(&GuiEvent::Finished { file_path: note_path.display().to_string() })
+        .map_err(|error| error.to_string())
+}
+
+/// Captures with the macOS helper until the session stops. Returns the capture errors.
+fn capture_macos(input: &LiveInput<'_>, events: &mut dyn EventSink) -> Result<Vec<String>, String> {
+    let LiveInput { cli, env, config, transcriber, note_path, log } = *input;
+    log.log(macos::LOG_CAPTURING_BANNER);
     let helper_path = helper::resolve_helper_path(
         cli.mac_audio_helper.as_deref(),
         config.mac_audio_helper.as_deref(),
@@ -145,18 +170,18 @@ fn run_live(cli: &Cli, env: EnvLookup<'_>, log: &dyn LogSink, events: &mut dyn E
     let force = StopSignal::new();
     let ui_stop = Arc::new(StopSignal::new());
     spawn_stdin_listener(Arc::clone(&ui_stop));
-    macos::install_sigint_handler();
+    install_sigint_handler();
 
     let gains = MixGains { system: config.mac_system_gain, microphone: config.mac_microphone_gain };
     let mut detector = NoSpeakerChanges;
     let mut run = LiveRun {
         session: LiveSession::new(gains),
         engine_name: ENGINE_NAME.into(),
-        note_path: &note_path,
-        transcriber: &transcriber,
+        note_path,
+        transcriber,
         detector: &mut detector,
         clock: &SystemClock,
-        log,
+        log: &log,
         events,
         platform: Platform { is_windows: false, speaker_markers: config.speaker_markers },
         stop: &stop,
@@ -166,21 +191,95 @@ fn run_live(cli: &Cli, env: EnvLookup<'_>, log: &dyn LogSink, events: &mut dyn E
         stop_timeout: helper::DEFAULT_STOP_TIMEOUT,
         poll_timeout: macos::POLL_TIMEOUT,
     };
-    let interrupts: &dyn Fn() -> u64 = &macos::sigint_count;
-    match macos::run_macos_capture(&mut run, &helper_path, &SystemMono, interrupts) {
-        Ok(()) => {}
-        Err(LiveError::Capture(error)) => {
-            let message = format!("{}{}", macos::CAPTURE_ERROR_PREFIX, error);
-            let _ = events.emit(&GuiEvent::Error { message: message.clone() });
-            log.log(&format!("❌ {message}"));
-        }
-        Err(LiveError::Flush(error)) => return Err(error.to_string()),
+    match macos::run_macos_capture(&mut run, &helper_path, &SystemMono, &sigint_count) {
+        Ok(()) => Ok(Vec::new()),
+        Err(LiveError::Capture(error)) => Ok(vec![format!("{}{error}", macos::CAPTURE_ERROR_PREFIX)]),
+        Err(LiveError::Flush(error)) => Err(error.to_string()),
     }
-    log.log(macos::LOG_FINALIZED);
-    events
-        .emit(&GuiEvent::Finished { file_path: note_path.display().to_string() })
-        .map_err(|error| error.to_string())?;
-    Ok(())
+}
+
+/// Microphone and speaker chosen in the settings.
+fn device_names(config: &WorkerConfig) -> DeviceNames {
+    DeviceNames { microphone: config.windows_microphone.clone(), speaker: config.windows_speaker.clone() }
+}
+
+/// Captures with WASAPI until the session stops. Returns the capture errors.
+fn capture_windows(input: &LiveInput<'_>, events: &mut dyn EventSink) -> Result<Vec<String>, String> {
+    let LiveInput { cli, config, transcriber, note_path, log, .. } = *input;
+    log.log(windows_session::LOG_CAPTURING_BANNER);
+    let settings =
+        CaptureSettings { names: device_names(config), buffer_seconds: config.windows_buffer_seconds };
+    let stop = StopSignal::new();
+    let ui_stop = Arc::new(StopSignal::new());
+    if cli.gui_events {
+        spawn_stdin_listener(Arc::clone(&ui_stop));
+    }
+    install_sigint_handler();
+    let stop_requested = || ui_stop.is_requested() || sigint_count() > 0;
+    // The capture also watches the user's stop, because a block may be transcribing meanwhile.
+    let stopped = || stop.is_requested() || stop_requested();
+
+    let shared_log: SharedLog = Arc::new(log);
+    let mut detector = NoSpeakerChanges;
+    let mut deps = FlushDeps {
+        transcriber,
+        detector: &mut detector,
+        clock: &SystemClock,
+        log: &log,
+        events,
+        note_path,
+        platform: Platform { is_windows: true, speaker_markers: config.speaker_markers },
+    };
+    let errors = windows_session::run_session(
+        |output| {
+            windows_session::capture_with_retries(
+                |errors| capture(connect, &settings, &shared_log, &output, &stopped, errors),
+                &stop,
+                |duration| sleep_unless_stopped(duration, &stop),
+                &*shared_log,
+            )
+        },
+        &mut deps,
+        &SystemMono,
+        &stop,
+        &stop_requested,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(errors.into_iter().map(|error| format!("{}{error}", windows_session::CAPTURE_ERROR_PREFIX)).collect())
+}
+
+/// Runs `--list-devices` or `--check`, which need neither an engine nor a note.
+fn run_device_mode(mode: DeviceMode, env: EnvLookup<'_>) -> ExitCode {
+    match mode {
+        DeviceMode::List => {
+            // Stdout carries only the JSON line.
+            println!("{}", listing_json(&list_devices(connect, &StdLog { to_stderr: true })));
+            ExitCode::SUCCESS
+        }
+        DeviceMode::Check => {
+            let config = WorkerConfig::from_env(env, &home_dir(env), cfg!(windows));
+            let log: SharedLog = Arc::new(StdLog { to_stderr: false });
+            // Nothing is transcribed: the windows are dropped.
+            let (output, _) = window_queue();
+            install_sigint_handler();
+            let started = Instant::now();
+            let result = run_check(
+                device_names(&config),
+                |settings, duration, errors| {
+                    let stopped = || started.elapsed() >= duration || sigint_count() > 0;
+                    capture(connect, settings, &log, &output, &stopped, errors)
+                },
+                &*log,
+            );
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("❌ {error}");
+                    ExitCode::from(EXIT_FAILURE)
+                }
+            }
+        }
+    }
 }
 
 /// Starts the stdin STOP listener on a detached thread; `STOP`/EOF latches the given signal.
@@ -200,31 +299,32 @@ fn fail(events: &mut dyn EventSink, message: String) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli = cli::parse(std::env::args().skip(1));
+    let env = |name: &str| std::env::var(name).ok();
+    match cli.device_mode() {
+        Ok(None) => {}
+        Ok(Some(mode)) => return run_device_mode(mode, &env),
+        Err(error) => {
+            eprintln!("❌ {error}\n{USAGE}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    }
+
     let log = StdLog { to_stderr: cli.gui_events };
     let mut events: Box<dyn EventSink> = if cli.gui_events {
         Box::new(JsonLineSink::new(true, io::stdout()))
     } else {
         Box::new(NullSink)
     };
-    let env = |name: &str| std::env::var(name).ok();
-
-    if !cli.wav_paths.is_empty() {
-        return match run_smoke(&cli, &env, &log, events.as_mut()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => fail(events.as_mut(), message),
-        };
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        match run_live(&cli, &env, &log, events.as_mut()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => fail(events.as_mut(), message),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    let result = if !cli.wav_paths.is_empty() {
+        run_smoke(&cli, &env, &log, events.as_mut())
+    } else if cfg!(any(target_os = "macos", windows)) {
+        run_live(&cli, &env, log, events.as_mut())
+    } else {
         eprintln!("{USAGE}");
-        ExitCode::from(EXIT_USAGE)
+        return ExitCode::from(EXIT_USAGE);
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => fail(events.as_mut(), message),
     }
 }

@@ -18,7 +18,6 @@ use crate::transcriber::Transcriber;
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
@@ -27,10 +26,6 @@ pub const LOG_MIC_MODE_NATIVE: &str = "🎤 Micrófono macOS: ScreenCaptureKit";
 /// Log when ScreenCaptureKit never delivered microphone packets.
 pub const LOG_NO_MIC_WARNING: &str =
     "⚠️ ScreenCaptureKit no entregó micrófono; se sigue transcribiendo el audio del sistema";
-/// Final banner printed when the session ends.
-pub const LOG_FINALIZED: &str = "\n🛑 Reunión finalizada";
-/// Prefix of the "saving to" banner.
-pub const LOG_SAVING_TO_PREFIX: &str = "📂 Guardando en: ";
 /// Banner printed when live capture starts.
 pub const LOG_CAPTURING_BANNER: &str =
     "🎙️ Capturando micrófono + audio del sistema... Ctrl+C para terminar";
@@ -419,30 +414,6 @@ pub fn run_macos_capture(
     let mut process = ChildProcess { child };
     run.run(&mut source, &mut process, mono, interrupts)
 }
-
-static SIGINT_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Cumulative SIGINT/SIGTERM-independent interrupt count observed by the worker.
-pub fn sigint_count() -> u64 {
-    SIGINT_COUNT.load(Ordering::SeqCst)
-}
-
-#[cfg(unix)]
-extern "C" fn on_sigint(_signal: i32) {
-    SIGINT_COUNT.fetch_add(1, Ordering::SeqCst);
-}
-
-/// Installs the SIGINT handler that counts interrupts for the macOS shutdown escalation.
-#[cfg(unix)]
-pub fn install_sigint_handler() {
-    unsafe {
-        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
-    }
-}
-
-/// No-op on platforms without Unix signals.
-#[cfg(not(unix))]
-pub fn install_sigint_handler() {}
 
 #[cfg(test)]
 mod tests {

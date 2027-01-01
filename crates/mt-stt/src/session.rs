@@ -1,6 +1,7 @@
 //! Block/flush logic ported from `flush_buffer` in `meeting_transcriber.py`.
 //! Pure over injected seams: transcriber, speaker detector, clock, log and event sink.
 
+use crate::capture::buffer::samples_to_ns;
 use crate::clock::{Clock, LogSink, seconds};
 use crate::note;
 use crate::protocol::{EventSink, GuiEvent, round_decimals};
@@ -95,6 +96,57 @@ impl BlockAccumulator {
     }
 }
 
+/// One transcription block and the monotonic time of its first sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedBlock {
+    pub start_ns: i64,
+    pub samples: Vec<f32>,
+}
+
+/// [`BlockAccumulator`] that remembers when the audio of each block started.
+#[derive(Debug, Default)]
+pub struct TimedBlockAccumulator {
+    blocks: BlockAccumulator,
+    start_ns: i64,
+}
+
+impl TimedBlockAccumulator {
+    /// Creates an empty accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends audio captured at `start_ns`, returning every complete block.
+    pub fn push(&mut self, start_ns: i64, input: &[f32]) -> Vec<TimedBlock> {
+        let buffered = self.blocks.buffered();
+        if buffered == 0 {
+            self.start_ns = start_ns;
+        }
+        let mut block_start_ns = self.start_ns;
+        // Samples of `input` consumed when the current block completes.
+        let mut consumed = BLOCK_SAMPLES - buffered;
+        let blocks = self
+            .blocks
+            .push(input)
+            .into_iter()
+            .map(|samples| {
+                let block = TimedBlock { start_ns: block_start_ns, samples };
+                block_start_ns = start_ns + samples_to_ns(consumed);
+                consumed += BLOCK_SAMPLES;
+                block
+            })
+            .collect();
+        self.start_ns = block_start_ns;
+        blocks
+    }
+
+    /// Takes the remaining partial block, if any.
+    pub fn take_tail(&mut self) -> Option<TimedBlock> {
+        let samples = self.blocks.take_tail();
+        (!samples.is_empty()).then_some(TimedBlock { start_ns: self.start_ns, samples })
+    }
+}
+
 /// Applies the Whisper short-block rule. Returns `None` when the block must be skipped,
 /// otherwise the audio to transcribe (zero-padded on Windows). Pure given `is_windows`.
 pub fn prepare_block(audio: Vec<f32>, engine_name: &str, is_windows: bool) -> Option<Vec<f32>> {
@@ -157,6 +209,17 @@ pub fn flush_block(
     pending_seconds: f64,
     audio_time: Option<DateTime<Local>>,
 ) -> Result<(), FlushError> {
+    flush_block_with(deps, audio, &|| pending_seconds, audio_time)
+}
+
+/// [`flush_block`] that reads the pending audio after the transcription, for captures that keep
+/// queueing audio meanwhile.
+pub fn flush_block_with(
+    deps: &mut FlushDeps<'_>,
+    audio: Vec<f32>,
+    pending_seconds: &dyn Fn() -> f64,
+    audio_time: Option<DateTime<Local>>,
+) -> Result<(), FlushError> {
     if audio.is_empty() {
         return Ok(());
     }
@@ -183,6 +246,7 @@ pub fn flush_block(
         deps.log.log(LOG_NO_SPEECH);
     }
 
+    let pending_seconds = pending_seconds();
     let elapsed = seconds(deps.clock.now_monotonic().saturating_duration_since(started));
     deps.log.log(&progress_line(&engine_name, elapsed, pending_seconds));
     if has_text {
@@ -233,6 +297,33 @@ mod tests {
         }
         assert_eq!(produced, 1);
         assert_eq!(acc.buffered(), 0);
+    }
+
+    #[test]
+    fn timed_blocks_have_a_fixed_size_and_start_at_their_first_sample() {
+        // Same proportions as the Python test: packets of 8, 17 and 9 tenths of a block.
+        const TENTH: usize = BLOCK_SAMPLES / 10;
+        const TENTH_NS: i64 = 3_000_000_000;
+        // The second packet comes after a two-tenth gap.
+        let packets = [(0, 8), (10, 17), (27, 9)];
+        let mut acc = TimedBlockAccumulator::new();
+        let mut blocks = Vec::new();
+        for (start, count) in packets {
+            blocks.extend(acc.push(start * TENTH_NS, &vec![1.0; count * TENTH]));
+        }
+        blocks.extend(acc.take_tail());
+        let summary: Vec<_> =
+            blocks.iter().map(|block| (block.start_ns / TENTH_NS, block.samples.len() / TENTH)).collect();
+        assert_eq!(summary, [(0, 10), (12, 10), (22, 10), (32, 4)]);
+        assert_eq!(acc.take_tail(), None);
+    }
+
+    #[test]
+    fn a_block_after_an_exact_boundary_starts_at_the_next_packet() {
+        let mut acc = TimedBlockAccumulator::new();
+        assert_eq!(acc.push(7, &vec![0.0; BLOCK_SAMPLES]).len(), 1);
+        assert!(acc.push(99, &[0.0]).is_empty());
+        assert_eq!(acc.take_tail().map(|block| block.start_ns), Some(99));
     }
 
     #[test]

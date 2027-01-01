@@ -11,6 +11,11 @@ use crate::speaker::SpeakerChangeDetector;
 use crate::transcriber::Transcriber;
 use std::path::Path;
 
+/// Final banner printed when the session ends.
+pub const LOG_FINALIZED: &str = "\n🛑 Reunión finalizada";
+/// Prefix of the "saving to" banner.
+pub const LOG_SAVING_TO_PREFIX: &str = "📂 Guardando en: ";
+
 /// Collaborators needed to flush blocks during a live session.
 pub struct LiveDeps<'a> {
     pub transcriber: &'a dyn Transcriber,

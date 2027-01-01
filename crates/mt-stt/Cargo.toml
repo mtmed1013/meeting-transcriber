@@ -23,6 +23,9 @@ tinyasr = { path = "../../vendor/tinyasr" }
 [dev-dependencies]
 tempfile = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(unix, windows))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "=0.29.0"
 
