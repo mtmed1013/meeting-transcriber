@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 hound = "3.5"
 tinyasr = { path = "../../vendor/tinyasr" }
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["static"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,6 +1,7 @@
 //! TinyASR engine (crate `tinyasr`, Apache-2.0 pinned rev) over 16 kHz mono f32 audio.
 
-use crate::transcriber::{TranscriberError, Transcriber, ensure_non_empty};
+pub use crate::transcriber::{FALLBACK_PARALLELISM, MAX_THREADS, host_parallelism, thread_count};
+use crate::transcriber::{TranscriberError, Transcriber, ensure_non_empty, require_model_file};
 use std::path::{Path, PathBuf};
 
 /// Engine name reported to the GUI.
@@ -11,17 +12,8 @@ pub const MODEL_SUBDIR: &str = "tinyasr";
 pub const ASR_FILE_NAME: &str = "en-es-it-pt.tzf";
 /// Silero VAD ONNX file name.
 pub const VAD_FILE_NAME: &str = "silero_vad.onnx";
-/// Upper bound of inference threads.
-pub const MAX_THREADS: usize = 4;
-/// Thread count used when the host does not report parallelism (Python default `cpu_count or 2`).
-pub const FALLBACK_PARALLELISM: usize = 2;
 /// Words are joined with this separator.
 pub const WORD_SEPARATOR: &str = " ";
-
-/// Thread count: `max(1, min(MAX_THREADS, parallelism / 2))`. Pure.
-pub fn thread_count(parallelism: usize) -> usize {
-    (parallelism / 2).clamp(1, MAX_THREADS)
-}
 
 /// Joins recognized word texts with single spaces, trimming each piece and dropping blanks. Pure.
 pub fn join_words<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
@@ -45,15 +37,7 @@ pub fn vad_path(models_dir: &Path) -> PathBuf {
 
 /// Verifies a model file exists and is non-empty (mirrors Python `_require_model`).
 pub fn require_model(path: &Path) -> Result<(), TranscriberError> {
-    let usable = std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
-    if usable {
-        Ok(())
-    } else {
-        Err(TranscriberError::ModelMissing {
-            engine: ENGINE_NAME.to_string(),
-            path: path.to_path_buf(),
-        })
-    }
+    require_model_file(path, ENGINE_NAME)
 }
 
 /// Loaded TinyASR models plus the single language they recognize.
@@ -105,11 +89,6 @@ impl Transcriber for TinyAsrTranscriber {
         let words: Vec<String> = session.flatten().map(|word| word.text).collect();
         Ok(join_words(words.iter().map(String::as_str)))
     }
-}
-
-/// Available parallelism of the host, with the Python fallback when unknown.
-pub fn host_parallelism() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(FALLBACK_PARALLELISM)
 }
 
 #[cfg(test)]

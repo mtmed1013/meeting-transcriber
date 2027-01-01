@@ -90,8 +90,10 @@ pub fn decode_header(header: &[u8; HEADER_BYTES]) -> Result<(Source, i64, usize)
 /// Decodes little-endian f32 samples from `payload` (length must be a multiple of 4).
 pub fn decode_samples(payload: &[u8]) -> Vec<f32> {
     payload
-        .chunks_exact(SAMPLE_BYTES)
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+        .as_chunks::<SAMPLE_BYTES>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
 }
 
