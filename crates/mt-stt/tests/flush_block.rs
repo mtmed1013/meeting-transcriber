@@ -4,9 +4,11 @@ mod common;
 
 use chrono::{Local, TimeZone};
 use common::{FakeClock, FakeEngine, FixedDetector, Log, RecordingEvents, lines};
+use mt_stt::mfcc::MfccExtractor;
 use mt_stt::note;
 use mt_stt::protocol::GuiEvent;
 use mt_stt::session::{FlushDeps, Platform, flush_block};
+use mt_stt::speaker::{DEFAULT_SPEAKER_CHANGE_THRESHOLD, MfccSpeakerDetector, signature_distance};
 use std::fs;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -215,4 +217,49 @@ fn block_saved_event_is_the_only_event_kind_emitted_by_flush() {
     let mut h = Harness::new(FakeEngine::new("TinyASR", "Hola"), Duration::from_millis(5), false);
     h.flush(&path, vec![0.0; SECOND], linux()).unwrap();
     assert!(matches!(h.events.events.as_slice(), [GuiEvent::BlockSaved { .. }]));
+}
+
+fn tone(frequency: f32) -> Vec<f32> {
+    (0..SECOND).map(|i| 0.5 * (std::f32::consts::TAU * frequency * i as f32 / SECOND as f32).sin()).collect()
+}
+
+/// Flushes `blocks` in order through one `MfccSpeakerDetector` and returns the note body.
+fn flush_with_mfcc(blocks: &[Vec<f32>]) -> String {
+    let dir = tempdir().unwrap();
+    let path = note_with_header(dir.path());
+    let engine = FakeEngine::new("TinyASR", "Hola");
+    let mut detector = MfccSpeakerDetector::new();
+    let clock = FakeClock::new(Duration::from_millis(5));
+    let log = Log::new();
+    let mut events = RecordingEvents::default();
+    for audio in blocks {
+        let mut deps = FlushDeps {
+            transcriber: &engine,
+            detector: &mut detector,
+            clock: &clock,
+            log: &log,
+            events: &mut events,
+            note_path: &path,
+            platform: Platform { is_windows: false, speaker_markers: true },
+        };
+        flush_block(&mut deps, audio.clone(), 0.0, None).unwrap();
+    }
+    fs::read_to_string(&path).unwrap()
+}
+
+#[test]
+fn mfcc_detector_marks_the_second_block_only_when_its_signature_moved_past_the_threshold() {
+    let extractor = MfccExtractor::new();
+    let (voice, silence) = (tone(300.0), vec![0.0; SECOND]);
+    let distance = signature_distance(&extractor.signature(&voice).unwrap(), &extractor.signature(&silence).unwrap());
+    assert!(distance > DEFAULT_SPEAKER_CHANGE_THRESHOLD, "distance {distance}");
+
+    let changed = flush_with_mfcc(&[voice.clone(), silence]);
+    assert_eq!(changed.matches(note::SPEAKER_CHANGE_MARKER).count(), 1);
+    let marker_at = changed.find(note::SPEAKER_CHANGE_MARKER).unwrap();
+    assert!(changed[..marker_at].contains("Hola"), "first block has no marker");
+    assert!(changed[marker_at..].contains("Hola"), "marker precedes the second text");
+
+    let same = flush_with_mfcc(&[voice.clone(), voice]);
+    assert!(!same.contains(note::SPEAKER_CHANGE_MARKER));
 }

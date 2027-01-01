@@ -26,7 +26,7 @@ use mt_stt::protocol::{EventSink, GuiEvent, JsonLineSink, NullSink};
 use mt_stt::session::{FlushDeps, Platform};
 use mt_stt::sigint::{install_sigint_handler, sigint_count};
 use mt_stt::smoke::{SmokeDeps, run_files};
-use mt_stt::speaker::NoSpeakerChanges;
+use mt_stt::speaker::detector_for;
 use mt_stt::stdin_stop::listen_for_stop;
 use mt_stt::stop::StopSignal;
 use mt_stt::transcriber::{Transcriber, host_parallelism};
@@ -135,10 +135,10 @@ fn run_smoke(cli: &Cli, env: EnvLookup<'_>, log: &dyn LogSink, events: &mut dyn 
         .iter()
         .map(|path| wav::read_mono_16k(path).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut detector = NoSpeakerChanges;
+    let mut detector = detector_for(config.speaker_markers);
     let mut deps = SmokeDeps {
         transcriber: transcriber.as_ref(),
-        detector: &mut detector,
+        detector: detector.as_mut(),
         clock: &SystemClock,
         log,
         events,
@@ -191,13 +191,13 @@ fn capture_macos(input: &LiveInput<'_>, events: &mut dyn EventSink) -> Result<Ve
     install_sigint_handler();
 
     let gains = MixGains { system: config.mac_system_gain, microphone: config.mac_microphone_gain };
-    let mut detector = NoSpeakerChanges;
+    let mut detector = detector_for(config.speaker_markers);
     let mut run = LiveRun {
         session: LiveSession::new(gains),
         engine_name: transcriber.name().into(),
         note_path,
         transcriber,
-        detector: &mut detector,
+        detector: detector.as_mut(),
         clock: &SystemClock,
         log: &log,
         events,
@@ -238,10 +238,10 @@ fn capture_windows(input: &LiveInput<'_>, events: &mut dyn EventSink) -> Result<
     let stopped = || stop.is_requested() || stop_requested();
 
     let shared_log: SharedLog = Arc::new(log);
-    let mut detector = NoSpeakerChanges;
+    let mut detector = detector_for(config.speaker_markers);
     let mut deps = FlushDeps {
         transcriber,
-        detector: &mut detector,
+        detector: detector.as_mut(),
         clock: &SystemClock,
         log: &log,
         events,

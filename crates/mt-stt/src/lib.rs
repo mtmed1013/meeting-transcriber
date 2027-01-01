@@ -8,6 +8,7 @@ pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod env;
+pub mod mfcc;
 pub mod note;
 pub mod protocol;
 pub mod qwen;
