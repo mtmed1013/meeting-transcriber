@@ -1189,8 +1189,8 @@ mod tests {
         assert!(error.starts_with(&format!("No se encontró el motor de transcripción nativo ({name}).")), "{error}");
         for path in [
             exe.with_file_name(&name),
-            scratch.path().join("target/debug").join(&name),
-            scratch.path().join("target/release").join(&name),
+            scratch.path().join("target").join("debug").join(&name),
+            scratch.path().join("target").join("release").join(&name),
         ] {
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
