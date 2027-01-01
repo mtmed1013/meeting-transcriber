@@ -107,7 +107,6 @@ El icono en la bandeja del sistema ofrece **Mostrar sesión**, **Configuración*
   - `mt-models`: inspección de repositorios Hugging Face, evaluación de memoria/tool-calling y descarga reanudable con verificación SHA-256.
   - `mt-ai`: cliente OpenAI-compatible, presupuesto de tokens, gestión del servidor local (`llama-server` / `mlx_lm`) y análisis map-reduce con progreso determinístico.
   - `mt-stt`: worker nativo de transcripción (`mt-stt-worker`): protocolo de eventos JSON-lines, captura macOS (helper Swift) y Windows (WASAPI), motores Qwen3-ASR, TinyASR y Whisper, y marcadores de hablante. Opciones: `--gui-events`, `--wav <archivo>` (prueba sobre WAV), `--models-dir <dir>`, `--mac-audio-helper <ruta>`, `--list-devices` y `--check` (Windows).
-- **Scripts Python heredados (`meeting_transcriber.py`, `transcription_engines.py`, `windows_audio.py`)**: la app ya no los usa ni los empaqueta; se mantienen solo como referencia para las pruebas de paridad hasta retirarlos.
 - **`macos/MeetingTranscriberAudio/`**: capturador nativo de audio del sistema y micrófono en macOS (`ScreenCaptureKit`).
 
 ## Compilación e instaladores
@@ -156,11 +155,8 @@ También se compila automáticamente en GitHub Actions (`.github/workflows/windo
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Tests Python (scripts heredados y contrato frontend/backend; los heredados necesitan numpy)
+# Tests Python (contrato frontend/backend; sin dependencias)
 python3 -m unittest discover -s tests
-
-# Solo el contrato frontend/backend (sin dependencias)
-python3 -m unittest discover -s tests -p 'test_gui_frontend_contract.py'
 
 # Worker nativo sobre un WAV (modelos en <repo>/models o --models-dir)
 cargo run -p mt-stt --bin mt-stt-worker -- --wav ejemplo.wav
