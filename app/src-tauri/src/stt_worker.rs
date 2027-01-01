@@ -1,5 +1,5 @@
-//! Speech-to-text session worker. Runs `meeting_transcriber.py --gui-events`, mirrors its JSON
-//! stdout events into a `SessionSnapshot`, emits `session-state`, and runs the post-meeting AI
+//! Speech-to-text session worker. Runs the native sidecar `mt-stt-worker --gui-events`, mirrors
+//! its JSON stdout events into a `SessionSnapshot`, emits `session-state`, and runs the post-meeting AI
 //! step when the meeting file is finished.
 
 use std::collections::VecDeque;
@@ -15,12 +15,13 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::settings_store::SettingsStore;
-use crate::stt_provisioning::{SttPaths, hidden_command, resolve_python_and_paths, whisper_size_name};
+use crate::stt_provisioning::{SttPaths, hidden_command, resolve_stt_paths, whisper_size_name, worker_binary};
 
 const SESSION_EVENT: &str = "session-state";
-const SCRIPT_NAME: &str = "meeting_transcriber.py";
 const MAC_AUDIO_HELPER_RELATIVE: &str =
     "macos/.build/MeetingTranscriberAudio.app/Contents/MacOS/MeetingTranscriberAudio";
+/// Flag that switches the worker's stdout to JSON events.
+const GUI_EVENTS_FLAG: &str = "--gui-events";
 const STOP_LINE: &[u8] = b"STOP\n";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const STDERR_TAIL_LINES: usize = 20;
@@ -52,7 +53,7 @@ pub struct SessionSnapshot {
     pub ai_enabled: bool,
 }
 
-/// One JSON line printed by `meeting_transcriber.py --gui-events`.
+/// One JSON line printed by `mt-stt-worker --gui-events`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum GuiEvent {
@@ -191,8 +192,7 @@ pub(crate) fn apply_event(snapshot: &mut SessionSnapshot, event: &GuiEvent) {
     }
 }
 
-/// Environment for the worker. Explicit values take precedence over the repo `.env`, because
-/// `python-dotenv` does not override variables that are already set.
+/// Environment for the worker: the settings it reads through `mt-stt` `WorkerConfig`.
 pub(crate) fn worker_env(settings: &AppSettings, paths: &SttPaths) -> Vec<(&'static str, String)> {
     let flag = |on: bool| (if on { "1" } else { "0" }).to_string();
     let whisper_size = whisper_size_name(settings.whisper_model).to_string();
@@ -210,23 +210,20 @@ pub(crate) fn worker_env(settings: &AppSettings, paths: &SttPaths) -> Vec<(&'sta
         ("MAC_SYSTEM_GAIN", settings.mac_system_gain.to_string()),
         ("MAC_MICROPHONE_GAIN", settings.mac_microphone_gain.to_string()),
         ("MT_MODELS_DIR", paths.models_dir.to_string_lossy().into_owned()),
-        // Keeps the JSON stream unbuffered and makes emoji logs safe on Windows pipes.
-        ("PYTHONUNBUFFERED", "1".to_string()),
-        ("PYTHONIOENCODING", "utf-8".to_string()),
     ];
-    let helper = paths.script_dir.join(MAC_AUDIO_HELPER_RELATIVE);
+    let helper = paths.app_root.join(MAC_AUDIO_HELPER_RELATIVE);
     if helper.is_file() {
         env.push(("MAC_AUDIO_HELPER", helper.to_string_lossy().into_owned()));
     }
     env
 }
 
-/// The raw setting, not the resolved engine: `transcription_engines.py` resolves `auto` itself.
+/// The raw setting, not the resolved engine: the worker resolves `auto` itself.
 fn engine_setting(engine: SttEngine) -> &'static str {
     match engine {
         SttEngine::Auto => "auto",
         SttEngine::Whisper => "whisper",
-        SttEngine::Whistle => "whistle",
+        SttEngine::TinyAsr => "tinyasr",
         SttEngine::Qwen3Asr => "qwen3_asr",
     }
 }
@@ -241,21 +238,17 @@ pub fn start_session(
         return Err("La aplicación se está cerrando.".to_string());
     }
     let settings = store.get();
-    let paths = resolve_python_and_paths(&app)?;
-    let script = paths.script_dir.join(SCRIPT_NAME);
-    if !script.is_file() {
-        return Err(format!("No se encontró {}", script.display()));
-    }
+    let paths = resolve_stt_paths(&app)?;
+    let worker = worker_binary()?;
 
     let mut active = lock(&state.active);
     if active.is_some() {
         return Err("Ya hay una sesión activa.".to_string());
     }
 
-    let mut child = hidden_command(&paths.python_exe)
-        .arg(&script)
-        .arg("--gui-events")
-        .current_dir(&paths.script_dir)
+    let mut child = hidden_command(&worker)
+        .arg(GUI_EVENTS_FLAG)
+        .current_dir(&paths.app_root)
         .envs(worker_env(&settings, &paths))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -440,10 +433,10 @@ mod tests {
             }
         );
         assert_eq!(
-            event(r#"{"event":"ready","file_path":"/vault/a.md","engine":"Cactus Whistle"}"#),
+            event(r#"{"event":"ready","file_path":"/vault/a.md","engine":"TinyASR"}"#),
             GuiEvent::Ready {
                 file_path: Some("/vault/a.md".to_string()),
-                engine: Some("Cactus Whistle".to_string()),
+                engine: Some("TinyASR".to_string()),
             }
         );
         assert_eq!(
@@ -548,6 +541,10 @@ mod tests {
         assert!(json.get("elapsedSeconds").is_some());
     }
 
+    fn env_of(settings: &AppSettings, paths: &SttPaths) -> std::collections::HashMap<&'static str, String> {
+        worker_env(settings, paths).into_iter().collect()
+    }
+
     #[test]
     fn worker_env_passes_the_selected_settings_and_the_raw_engine() {
         let settings = AppSettings {
@@ -557,17 +554,19 @@ mod tests {
             whisper_vad_filter: false,
             transcription_language: "en".to_string(),
             output_dir: PathBuf::from("/vault"),
+            windows_microphone: "Mic".to_string(),
+            windows_speaker: "Spk".to_string(),
             windows_buffer_seconds: 2.5,
+            mac_system_gain: 1.5,
+            mac_microphone_gain: 0.5,
             ..AppSettings::default()
         };
         let paths = SttPaths {
-            script_dir: PathBuf::from("/nonexistent-app-root"),
-            python_exe: PathBuf::from("/py"),
+            app_root: PathBuf::from("/nonexistent-app-root"),
             models_dir: PathBuf::from("/models"),
-            runtime_dir: PathBuf::from("/runtime"),
         };
 
-        let env: std::collections::HashMap<_, _> = worker_env(&settings, &paths).into_iter().collect();
+        let env = env_of(&settings, &paths);
         assert_eq!(env["OBSIDIAN_DIR"], "/vault");
         assert_eq!(env["TRANSCRIPTION_ENGINE"], "qwen3_asr");
         assert_eq!(env["WHISPER_MODEL"], "medium");
@@ -575,8 +574,47 @@ mod tests {
         assert_eq!(env["TRANSCRIPTION_LANGUAGE"], "en");
         assert_eq!(env["SPEAKER_MARKERS"], "1");
         assert_eq!(env["WHISPER_VAD_FILTER"], "0");
+        assert_eq!(env["WINDOWS_MICROPHONE"], "Mic");
+        assert_eq!(env["WINDOWS_SPEAKER"], "Spk");
         assert_eq!(env["WINDOWS_BUFFER_SECONDS"], "2.5");
+        assert_eq!(env["MAC_SYSTEM_GAIN"], "1.5");
+        assert_eq!(env["MAC_MICROPHONE_GAIN"], "0.5");
         assert_eq!(env["MT_MODELS_DIR"], "/models");
         assert!(!env.contains_key("MAC_AUDIO_HELPER"));
+        assert_eq!(env.len(), 13, "{env:?}");
+    }
+
+    #[test]
+    fn worker_env_carries_no_python_variables() {
+        let paths = SttPaths { app_root: PathBuf::from("/app"), models_dir: PathBuf::from("/m") };
+        let env = env_of(&AppSettings::default(), &paths);
+        assert!(env.keys().all(|key| !key.starts_with("PYTHON")), "{env:?}");
+    }
+
+    #[test]
+    fn worker_env_sends_every_engine_as_its_raw_worker_value() {
+        let paths = SttPaths { app_root: PathBuf::from("/app"), models_dir: PathBuf::from("/m") };
+        for (engine, raw) in [
+            (SttEngine::Auto, "auto"),
+            (SttEngine::Whisper, "whisper"),
+            (SttEngine::TinyAsr, "tinyasr"),
+            (SttEngine::Qwen3Asr, "qwen3_asr"),
+        ] {
+            let settings = AppSettings { stt_engine: engine, ..AppSettings::default() };
+            assert_eq!(env_of(&settings, &paths)["TRANSCRIPTION_ENGINE"], raw);
+        }
+    }
+
+    #[test]
+    fn worker_env_points_at_the_mac_audio_helper_when_it_exists() {
+        let scratch = tempfile::tempdir().unwrap();
+        let helper = scratch.path().join(MAC_AUDIO_HELPER_RELATIVE);
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "helper").unwrap();
+        let paths = SttPaths { app_root: scratch.path().to_path_buf(), models_dir: PathBuf::from("/m") };
+
+        let env = env_of(&AppSettings::default(), &paths);
+
+        assert_eq!(env["MAC_AUDIO_HELPER"], helper.to_string_lossy());
     }
 }

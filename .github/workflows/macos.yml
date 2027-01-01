@@ -42,9 +42,18 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
+      - name: Build the native STT worker sidecar
+        # Tauri bundles `binaries/mt-stt-worker-<triple>` next to the app executable.
+        working-directory: .
+        run: |
+          cargo build --release -p mt-stt --bin mt-stt-worker --target aarch64-apple-darwin
+          mkdir -p app/src-tauri/binaries
+          cp target/aarch64-apple-darwin/release/mt-stt-worker app/src-tauri/binaries/mt-stt-worker-aarch64-apple-darwin
+
       - name: Build the DMG
         # Ad-hoc signed (signingIdentity "-"): not notarized, so Gatekeeper asks the first time.
-        run: cargo tauri build --bundles dmg --target aarch64-apple-darwin
+        # The sidecar is declared only here, so plain `cargo test`/`clippy` build without binaries/.
+        run: cargo tauri build --bundles dmg --target aarch64-apple-darwin --config '{"bundle":{"externalBin":["binaries/mt-stt-worker"]}}'
 
       - name: List the DMG
         if: always()

@@ -4,8 +4,11 @@ members = [
     "crates/mt-core",
     "crates/mt-models",
     "crates/mt-ai",
+    "crates/mt-stt",
     "app/src-tauri",
 ]
+# Vendored third-party source: built as a path dependency, never a workspace member.
+exclude = ["vendor/tinyasr"]
 
 [workspace.package]
 version = "0.1.0"

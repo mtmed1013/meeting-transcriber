@@ -1,0 +1,33 @@
+[package]
+name = "mt-stt"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "mt_stt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mt-stt-worker"
+path = "src/main.rs"
+
+[dependencies]
+mt-core = { path = "../mt-core" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hound = "3.5"
+rustfft = "6.2"
+tinyasr = { path = "../../vendor/tinyasr" }
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["static"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "=0.29.0"
+

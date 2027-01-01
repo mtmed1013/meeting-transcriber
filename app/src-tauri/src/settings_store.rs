@@ -55,12 +55,12 @@ impl Platform {
         }
     }
 
-    /// Mirrors `transcription_engines.py`: Whistle runs on Windows x64 and Apple Silicon macOS.
-    pub fn whistle_supported(&self) -> bool {
+    /// Mirrors `mt-stt` `EnginePlatform`: TinyASR runs on Windows x64 and Apple Silicon macOS.
+    pub fn tinyasr_supported(&self) -> bool {
         (self.os == "windows" && self.arch == "x86_64") || self.is_apple_silicon()
     }
 
-    /// Mirrors `transcription_engines.py`: Qwen3-ASR (sherpa-onnx) runs on Windows x64 only.
+    /// Mirrors `mt-stt` `EnginePlatform`: Qwen3-ASR (sherpa-onnx) runs on Windows x64 only.
     pub fn qwen3_asr_supported(&self) -> bool {
         self.os == "windows" && self.arch == "x86_64"
     }
@@ -192,7 +192,7 @@ pub struct SettingsView {
     pub recommended_runtime: String,
     pub platform_os: String,
     pub platform_arch: String,
-    pub whistle_supported: bool,
+    pub tiny_asr_supported: bool,
     pub qwen3_asr_supported: bool,
     pub default_ai_models_dir: String,
 }
@@ -237,7 +237,7 @@ impl SettingsView {
             recommended_runtime: platform.recommended_runtime().to_string(),
             platform_os: platform.os.to_string(),
             platform_arch: platform.arch.to_string(),
-            whistle_supported: platform.whistle_supported(),
+            tiny_asr_supported: platform.tinyasr_supported(),
             qwen3_asr_supported: platform.qwen3_asr_supported(),
             default_ai_models_dir: path_text(default_ai_models_dir),
         }
@@ -659,21 +659,22 @@ mod tests {
     }
 
     #[test]
-    fn view_reports_runtime_and_whistle_support_per_platform() {
+    fn view_reports_runtime_and_tinyasr_support_per_platform() {
         let mac = view(&AppSettings::default(), MAC_ARM);
         assert_eq!(mac["recommendedRuntime"], json!("mlx"));
-        assert_eq!(mac["whistleSupported"], json!(true));
+        assert_eq!(mac["tinyAsrSupported"], json!(true));
+        assert!(mac.get("whistleSupported").is_none());
         assert_eq!(mac["platformOs"], json!("macos"));
         assert_eq!(mac["platformArch"], json!("aarch64"));
         assert_eq!(mac["defaultAiModelsDir"], json!("/data/ai-models"));
 
         let windows = view(&AppSettings::default(), WINDOWS_X64);
         assert_eq!(windows["recommendedRuntime"], json!("gguf"));
-        assert_eq!(windows["whistleSupported"], json!(true));
+        assert_eq!(windows["tinyAsrSupported"], json!(true));
 
         let intel = view(&AppSettings::default(), MAC_INTEL);
         assert_eq!(intel["recommendedRuntime"], json!("gguf"));
-        assert_eq!(intel["whistleSupported"], json!(false));
+        assert_eq!(intel["tinyAsrSupported"], json!(false));
     }
 
     #[test]

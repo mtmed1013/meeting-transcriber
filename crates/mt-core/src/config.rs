@@ -8,14 +8,20 @@ use serde::{Deserialize, Serialize};
 /// Smallest buffer the Windows recorder accepts; matches the legacy `max(0.2, ...)` clamp.
 const MIN_WINDOWS_BUFFER_SECONDS: f64 = 0.2;
 
-/// Speech-to-text engine selection. `Auto` picks Qwen3-ASR on Windows x64, Whistle on Apple
+/// Error for an unknown `TRANSCRIPTION_ENGINE` value; same text as the native worker.
+pub const ENGINE_INVALID_MESSAGE: &str =
+    "TRANSCRIPTION_ENGINE debe ser auto, whisper, tinyasr o qwen3_asr.";
+
+/// Speech-to-text engine selection. `Auto` picks Qwen3-ASR on Windows x64, TinyASR on Apple
 /// Silicon, and Whisper elsewhere.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SttEngine {
     #[default]
     Auto,
-    Whistle,
+    /// TinyASR `en-es-it-pt` pack. Settings written before it replaced Cactus Whistle say `whistle`.
+    #[serde(rename = "tinyasr", alias = "whistle")]
+    TinyAsr,
     Whisper,
     /// Qwen3-ASR 0.6B int8 through sherpa-onnx; Windows x64 only.
     #[serde(rename = "qwen3_asr")]
@@ -196,7 +202,7 @@ pub fn import_dotenv(contents: &str, base: &mut AppSettings) {
     if let Some(dir) = get("OBSIDIAN_DIR") {
         base.output_dir = PathBuf::from(dir);
     }
-    if let Some(engine) = get("TRANSCRIPTION_ENGINE").and_then(parse_engine) {
+    if let Some(Ok(engine)) = get("TRANSCRIPTION_ENGINE").map(parse_engine) {
         base.stt_engine = engine;
     }
     if let Some(language) = get("TRANSCRIPTION_LANGUAGE").or_else(|| get("WHISPER_LANGUAGE")) {
@@ -277,13 +283,14 @@ fn parse_dotenv_value(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-fn parse_engine(value: &str) -> Option<SttEngine> {
-    match value.to_lowercase().as_str() {
-        "auto" => Some(SttEngine::Auto),
-        "whisper" => Some(SttEngine::Whisper),
-        "whistle" => Some(SttEngine::Whistle),
-        "qwen3_asr" => Some(SttEngine::Qwen3Asr),
-        _ => None,
+/// Parses a `TRANSCRIPTION_ENGINE` value; legacy `whistle` maps to TinyASR.
+fn parse_engine(value: &str) -> Result<SttEngine, &'static str> {
+    match value.trim().to_lowercase().as_str() {
+        "auto" => Ok(SttEngine::Auto),
+        "whisper" => Ok(SttEngine::Whisper),
+        "tinyasr" | "whistle" => Ok(SttEngine::TinyAsr),
+        "qwen3_asr" => Ok(SttEngine::Qwen3Asr),
+        _ => Err(ENGINE_INVALID_MESSAGE),
     }
 }
 
@@ -379,7 +386,8 @@ mod tests {
         for (raw, expected) in [
             ("auto", SttEngine::Auto),
             ("WHISPER", SttEngine::Whisper),
-            (" Whistle ", SttEngine::Whistle),
+            (" TinyASR ", SttEngine::TinyAsr),
+            (" Whistle ", SttEngine::TinyAsr),
             ("QWEN3_ASR", SttEngine::Qwen3Asr),
         ] {
             let mut s = base();
@@ -597,6 +605,30 @@ UNKNOWN_KEY=whatever
         assert!(json.contains("\"ai_source\":\"api\""), "{json}");
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn tinyasr_serializes_as_tinyasr_and_legacy_whistle_loads_as_tinyasr() {
+        let mut s = base();
+        s.stt_engine = SttEngine::TinyAsr;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"stt_engine\":\"tinyasr\""), "{json}");
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"stt_engine":"whistle"}"#).unwrap();
+        assert_eq!(legacy.stt_engine, SttEngine::TinyAsr);
+        let current: AppSettings = serde_json::from_str(r#"{"stt_engine":"tinyasr"}"#).unwrap();
+        assert_eq!(current.stt_engine, SttEngine::TinyAsr);
+    }
+
+    #[test]
+    fn parse_engine_rejects_unknown_values_with_the_engine_list_message() {
+        assert_eq!(
+            parse_engine("vosk"),
+            Err("TRANSCRIPTION_ENGINE debe ser auto, whisper, tinyasr o qwen3_asr.")
+        );
+        assert_eq!(parse_engine("tinyasr"), Ok(SttEngine::TinyAsr));
+        assert_eq!(parse_engine("whistle"), Ok(SttEngine::TinyAsr));
+        assert_eq!(parse_engine("qwen3_asr"), Ok(SttEngine::Qwen3Asr));
     }
 
     #[test]

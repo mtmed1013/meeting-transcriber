@@ -40,9 +40,24 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
+      - name: Build the native STT worker sidecar
+        # Tauri bundles `binaries/mt-stt-worker-<triple>.exe` next to the app executable.
+        working-directory: .
+        run: |
+          cargo build --release -p mt-stt --bin mt-stt-worker --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path app/src-tauri/binaries | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/mt-stt-worker.exe app/src-tauri/binaries/mt-stt-worker-x86_64-pc-windows-msvc.exe -Force
+
       - name: Build the app and its installers
-        # WiX (MSI) and NSIS are downloaded by Tauri on first use.
-        run: cargo tauri build --bundles msi,nsis --target x86_64-pc-windows-msvc
+        # WiX (MSI) and NSIS are downloaded by Tauri on first use. The sidecar is declared only here,
+        # so plain `cargo test`/`clippy` build without the binaries/ folder.
+        # The JSON goes through a file: PowerShell quoting of inline JSON differs between versions.
+        run: |
+          $sidecarConfig = Join-Path $env:RUNNER_TEMP 'tauri-sidecar.json'
+          Set-Content -Path $sidecarConfig -Value '{"bundle":{"externalBin":["binaries/mt-stt-worker"]}}' -Encoding ascii
+          cargo tauri build --bundles msi,nsis --target x86_64-pc-windows-msvc --config $sidecarConfig
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: List the installers
         if: always()

@@ -162,18 +162,15 @@
               <div class="ui-text"><label class="ui-label" for="sttEngine">Motor</label><span class="ui-hint" id="sttEngineHint">Automático elige el motor adecuado para este equipo.</span></div>
               <select class="ui-select" id="sttEngine">
                 <option value="auto">Automático</option>
-                <option value="whistle">Whistle</option>
+                <option value="tinyasr">TinyASR (español)</option>
                 <option value="whisper">Whisper</option>
                 <option value="qwen3_asr">Qwen3-ASR (0.6B)</option>
               </select>
             </div>
             <div class="ui-row" id="whisperModelRow">
-              <div class="ui-text"><label class="ui-label" for="whisperModel">Tamaño de Whisper</label><span class="ui-hint">Los modelos grandes son más precisos y más lentos.</span></div>
+              <div class="ui-text"><label class="ui-label" for="whisperModel">Tamaño de Whisper</label><span class="ui-hint">Whisper small (~375 MB) es el único tamaño con archivos fijados.</span></div>
               <select class="ui-select" id="whisperModel">
-                <option value="tiny">Tiny</option>
-                <option value="base">Base</option>
                 <option value="small">Small</option>
-                <option value="medium">Medium</option>
               </select>
             </div>
             <div class="ui-row ui-row--stack">
@@ -509,7 +506,7 @@
           done: { label: "Completada", cls: "ui-badge--ok", text: "Sesión guardada.", tone: "ok" },
           error: { label: "Error", cls: "ui-badge--error", text: "Ha ocurrido un error.", tone: "error" }
         };
-        var ENGINE_LABELS = { auto: "Automático", whistle: "Whistle", whisper: "Whisper", qwen3_asr: "Qwen3-ASR (0.6B)" };
+        var ENGINE_LABELS = { auto: "Automático", tinyasr: "TinyASR (español)", whisper: "Whisper", qwen3_asr: "Qwen3-ASR (0.6B)" };
         var DEFAULT_SNAPSHOT = {
           phase: "idle",
           elapsedSeconds: 0,
@@ -704,14 +701,18 @@
 
         // ---------- Session: settings summary ----------
 
+        // Engine that runs for `choice` on the platform described by the settings view `v`.
+        function resolveSttEngine(choice, v) {
+          if (choice !== "auto") return choice;
+          if (v && v.qwen3AsrSupported) return "qwen3_asr";
+          if (v && v.tinyAsrSupported) return "tinyasr";
+          return "whisper";
+        }
+
         function sttSummary(v) {
-          if (v.sttEngine === "qwen3_asr") return "Qwen3-ASR 0.6B";
-          if (v.sttEngine === "auto" && v.qwen3AsrSupported) return "Automático (Qwen3-ASR)";
-          if (v.sttEngine === "whistle") return "Whistle (modelo único)";
-          if (v.sttEngine === "auto" && v.whistleSupported) return "Automático (Whistle)";
-          var model = v.whisperModel || "small";
-          if (v.sttEngine === "auto") return "Automático (Whisper · " + model + ")";
-          return "Whisper · " + model;
+          var engine = resolveSttEngine(v.sttEngine, v);
+          var label = engine === "whisper" ? "Whisper · " + (v.whisperModel || "small") : ENGINE_LABELS[engine];
+          return v.sttEngine === "auto" ? ENGINE_LABELS.auto + " (" + label + ")" : label;
         }
 
         function aiSummary(v) {
@@ -744,7 +745,7 @@
           selectValue($("theme"), v.theme);
 
           // STT
-          $("sttEngine").querySelector('option[value="whistle"]').disabled = !v.whistleSupported;
+          $("sttEngine").querySelector('option[value="tinyasr"]').disabled = !v.tinyAsrSupported;
           $("sttEngine").querySelector('option[value="qwen3_asr"]').disabled = !v.qwen3AsrSupported;
           $("sttEngine").value = v.sttEngine;
           selectValue($("whisperModel"), v.whisperModel);
@@ -877,32 +878,27 @@
 
         // ---------- STT ----------
 
-        // Qwen3-ASR is active when chosen explicitly, or when Automático resolves to it (Windows x64).
-        // Whistle is active when chosen explicitly, or when Automático resolves to it on this machine.
+        // Explicit choices run as chosen; Automático prefers Qwen3-ASR, then TinyASR, then Whisper.
         function effectiveSttEngine() {
-          var choice = $("sttEngine").value;
-          if (choice === "qwen3_asr") return "qwen3_asr";
-          if (choice === "whistle") return "whistle";
-          if (choice === "auto" && state.view && state.view.qwen3AsrSupported) return "qwen3_asr";
-          if (choice === "auto" && state.view && state.view.whistleSupported) return "whistle";
-          return "whisper";
+          return resolveSttEngine($("sttEngine").value, state.view);
         }
 
-        // Whisper-only controls (model size, VAD filter) are hidden while Whistle or Qwen3-ASR is active.
+        var STT_ENGINE_HINTS = {
+          qwen3_asr: "Qwen3-ASR 0.6B (~1 GB, CPU, sin conexión) se usa en este equipo (Windows).",
+          tinyasr: "TinyASR (~32 MB, CPU, sin conexión) usa un único modelo fijo sin variantes de tamaño."
+        };
+
+        // Whisper-only controls (model size, VAD filter) are hidden while TinyASR or Qwen3-ASR is active.
         function updateSttVisibility() {
-          var engine = effectiveSttEngine();
-          var isWhistle = engine === "whistle";
-          var isQwen = engine === "qwen3_asr";
-          $("whisperModelRow").hidden = isWhistle || isQwen;
-          $("whisperVadRow").hidden = isWhistle || isQwen;
-          if (isQwen) {
-            $("sttEngineHint").textContent = "Qwen3-ASR 0.6B (~1 GB, CPU, sin conexión) se usa en este equipo.";
-          } else if (isWhistle) {
-            $("sttEngineHint").textContent = "Whistle usa un único modelo fijo (whistle.cact, 16.9 MB) sin variantes de tamaño.";
+          var hint = STT_ENGINE_HINTS[effectiveSttEngine()];
+          $("whisperModelRow").hidden = !!hint;
+          $("whisperVadRow").hidden = !!hint;
+          if (hint) {
+            $("sttEngineHint").textContent = hint;
           } else if ($("sttEngine").value === "auto") {
             $("sttEngineHint").textContent = "Automático usa Whisper en este equipo.";
           } else {
-            $("sttEngineHint").textContent = "Whisper permite elegir tamaño de modelo y filtro de voz (VAD).";
+            $("sttEngineHint").textContent = "Whisper small (~375 MB) con filtro de voz (VAD) opcional; respaldo universal.";
           }
         }
 
