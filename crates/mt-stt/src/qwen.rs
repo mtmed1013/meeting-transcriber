@@ -124,11 +124,13 @@ mod tests {
     #[test]
     fn recognizer_config_points_at_the_bundle_with_python_limits() {
         let config = recognizer_config(Path::new("/m"), 16);
+        let bundle = Path::new("/m").join("qwen3-asr-0.6b");
+        let shown = |path: std::path::PathBuf| Some(path.display().to_string());
         let qwen = &config.model_config.qwen3_asr;
-        assert_eq!(qwen.conv_frontend.as_deref(), Some("/m/qwen3-asr-0.6b/conv_frontend.onnx"));
-        assert_eq!(qwen.encoder.as_deref(), Some("/m/qwen3-asr-0.6b/encoder.int8.onnx"));
-        assert_eq!(qwen.decoder.as_deref(), Some("/m/qwen3-asr-0.6b/decoder.int8.onnx"));
-        assert_eq!(qwen.tokenizer.as_deref(), Some("/m/qwen3-asr-0.6b/tokenizer"));
+        assert_eq!(qwen.conv_frontend.clone().map(std::path::PathBuf::from).map(|p| p.display().to_string()), shown(bundle.join("conv_frontend.onnx")));
+        assert_eq!(qwen.encoder.clone().map(std::path::PathBuf::from).map(|p| p.display().to_string()), shown(bundle.join("encoder.int8.onnx")));
+        assert_eq!(qwen.decoder.clone().map(std::path::PathBuf::from).map(|p| p.display().to_string()), shown(bundle.join("decoder.int8.onnx")));
+        assert_eq!(qwen.tokenizer.clone().map(std::path::PathBuf::from).map(|p| p.display().to_string()), shown(bundle.join("tokenizer")));
         assert_eq!((qwen.max_total_len, qwen.max_new_tokens), (1024, 256));
         assert_eq!(config.feat_config.feature_dim, 128);
         assert_eq!(config.model_config.num_threads, 4);
@@ -139,7 +141,7 @@ mod tests {
     fn missing_bundle_names_the_first_missing_file() {
         let dir = tempdir().unwrap();
         let error = Qwen3AsrTranscriber::load(dir.path(), Some("es"), 4).err().expect("must fail");
-        let expected = dir.path().join("qwen3-asr-0.6b/conv_frontend.onnx");
+        let expected = dir.path().join("qwen3-asr-0.6b").join("conv_frontend.onnx");
         assert_eq!(error, TranscriberError::ModelMissing { engine: ENGINE_NAME.into(), path: expected.clone() });
         assert!(error.to_string().starts_with("No se encontró el modelo local de Qwen3-ASR 0.6B:"));
         assert!(error.to_string().contains(&expected.display().to_string()));

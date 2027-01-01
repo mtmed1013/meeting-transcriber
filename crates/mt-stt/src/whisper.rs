@@ -132,12 +132,13 @@ mod tests {
     fn recognizer_config_sets_files_language_and_task() {
         let files = WhisperFiles::new(Path::new("/m"), "small");
         let config = recognizer_config(&files, Some("es"), 6);
+        let shown = |path: &std::path::Path| path.display().to_string();
         let whisper = &config.model_config.whisper;
-        assert_eq!(whisper.encoder.as_deref(), Some("/m/whisper-small/small-encoder.int8.onnx"));
-        assert_eq!(whisper.decoder.as_deref(), Some("/m/whisper-small/small-decoder.int8.onnx"));
+        assert_eq!(whisper.encoder.as_deref(), Some(shown(&files.encoder).as_str()));
+        assert_eq!(whisper.decoder.as_deref(), Some(shown(&files.decoder).as_str()));
         assert_eq!(whisper.language.as_deref(), Some("es"));
         assert_eq!(whisper.task.as_deref(), Some("transcribe"));
-        assert_eq!(config.model_config.tokens.as_deref(), Some("/m/whisper-small/small-tokens.txt"));
+        assert_eq!(config.model_config.tokens.as_deref(), Some(shown(&files.tokens).as_str()));
         assert_eq!(config.model_config.num_threads, 3);
         assert_eq!(config.model_config.provider.as_deref(), Some("cpu"));
         assert_eq!(recognizer_config(&files, None, 6).model_config.whisper.language, None);
