@@ -60,8 +60,15 @@ impl Platform {
         (self.os == "windows" && self.arch == "x86_64") || self.is_apple_silicon()
     }
 
-    /// Mirrors `mt-stt` `EnginePlatform`: Qwen3-ASR (sherpa-onnx) runs on Windows x64 only.
+    /// Mirrors `mt-stt` `EnginePlatform`: Qwen3-ASR (sherpa-onnx) runs on Windows x64 and macOS
+    /// (Apple Silicon and Intel).
     pub fn qwen3_asr_supported(&self) -> bool {
+        (self.os == "windows" && self.arch == "x86_64") || self.os == "macos"
+    }
+
+    /// Mirrors `mt-stt` `EnginePlatform::auto_prefers_qwen3_asr`: `auto` picks Qwen3-ASR on
+    /// Windows x64 only; on macOS it runs only when requested explicitly.
+    pub fn auto_prefers_qwen3_asr(&self) -> bool {
         self.os == "windows" && self.arch == "x86_64"
     }
 }
@@ -678,15 +685,15 @@ mod tests {
     }
 
     #[test]
-    fn view_reports_qwen3_asr_support_only_on_windows_x64() {
+    fn view_reports_qwen3_asr_support_on_windows_x64_and_macos() {
         let windows = view(&AppSettings::default(), WINDOWS_X64);
         assert_eq!(windows["qwen3AsrSupported"], json!(true));
 
         let mac = view(&AppSettings::default(), MAC_ARM);
-        assert_eq!(mac["qwen3AsrSupported"], json!(false));
+        assert_eq!(mac["qwen3AsrSupported"], json!(true));
 
         let intel = view(&AppSettings::default(), MAC_INTEL);
-        assert_eq!(intel["qwen3AsrSupported"], json!(false));
+        assert_eq!(intel["qwen3AsrSupported"], json!(true));
 
         let windows_arm = Platform {
             os: "windows",

@@ -32,6 +32,7 @@ pub enum EngineKind {
 pub struct EnginePlatform {
     pub windows_x64: bool,
     pub macos_arm64: bool,
+    pub macos_x64: bool,
 }
 
 impl EnginePlatform {
@@ -40,6 +41,7 @@ impl EnginePlatform {
         Self {
             windows_x64: cfg!(windows) && cfg!(target_arch = "x86_64"),
             macos_arm64: cfg!(target_os = "macos") && cfg!(target_arch = "aarch64"),
+            macos_x64: cfg!(target_os = "macos") && cfg!(target_arch = "x86_64"),
         }
     }
 
@@ -48,8 +50,13 @@ impl EnginePlatform {
         self.windows_x64 || self.macos_arm64
     }
 
-    /// Qwen3-ASR ships for Windows x64 only.
+    /// Qwen3-ASR ships for Windows x64 and macOS (Apple Silicon and Intel).
     pub const fn supports_qwen3_asr(self) -> bool {
+        self.windows_x64 || self.macos_arm64 || self.macos_x64
+    }
+
+    /// Qwen3-ASR is the `auto` choice only on Windows x64; on macOS it runs only when requested.
+    pub const fn auto_prefers_qwen3_asr(self) -> bool {
         self.windows_x64
     }
 }
@@ -59,7 +66,7 @@ impl EnginePlatform {
 pub enum EngineError {
     #[error("TRANSCRIPTION_ENGINE debe ser auto, whisper, tinyasr o qwen3_asr.")]
     Invalid,
-    #[error("Qwen3-ASR local está disponible en Windows x64.")]
+    #[error("Qwen3-ASR local está disponible en Windows x64 y macOS.")]
     QwenUnsupported,
     #[error("TinyASR local está disponible en Windows x64 y macOS Apple Silicon.")]
     TinyAsrUnsupported,
@@ -77,7 +84,8 @@ pub fn is_auto(requested: &str) -> bool {
 }
 
 /// Resolves `requested` for `platform`. `auto` picks Qwen3-ASR on Windows x64, TinyASR on macOS
-/// Apple Silicon and Whisper elsewhere; explicit engines are validated against the platform. Pure.
+/// Apple Silicon and Whisper elsewhere (macOS Intel included); explicit engines are validated
+/// against the platform, so Qwen3-ASR can be chosen explicitly on any platform that ships it. Pure.
 pub fn resolve_engine(requested: &str, platform: EnginePlatform) -> Result<EngineKind, EngineError> {
     let request = normalize_request(requested);
     let kind = match request.as_str() {
@@ -94,11 +102,13 @@ pub fn resolve_engine(requested: &str, platform: EnginePlatform) -> Result<Engin
     }
 }
 
-/// Engines tried by `auto`, in order: Qwen3-ASR (Windows x64), TinyASR (where it ships), Whisper.
-/// Never empty; Whisper is the universal last resort. Pure.
+/// Engines tried by `auto`, in order: Qwen3-ASR (Windows x64 only), TinyASR (where it ships),
+/// Whisper. Never empty; Whisper is the universal last resort. Qwen3-ASR is deliberately absent
+/// from the automatic fallback on macOS: it enters `auto` there only if the user asks for it
+/// explicitly, so the macOS default stays TinyASR → Whisper. Pure.
 pub fn auto_order(platform: EnginePlatform) -> Vec<EngineKind> {
     [
-        (EngineKind::Qwen3Asr, platform.supports_qwen3_asr()),
+        (EngineKind::Qwen3Asr, platform.auto_prefers_qwen3_asr()),
         (EngineKind::TinyAsr, platform.supports_tinyasr()),
         (EngineKind::Whisper, true),
     ]
@@ -227,17 +237,32 @@ mod tests {
     use std::cell::RefCell;
     use tempfile::tempdir;
 
-    const WINDOWS_X64: EnginePlatform = EnginePlatform { windows_x64: true, macos_arm64: false };
-    const MACOS_ARM64: EnginePlatform = EnginePlatform { windows_x64: false, macos_arm64: true };
-    const OTHER: EnginePlatform = EnginePlatform { windows_x64: false, macos_arm64: false };
+    const WINDOWS_X64: EnginePlatform = EnginePlatform { windows_x64: true, macos_arm64: false, macos_x64: false };
+    const MACOS_ARM64: EnginePlatform = EnginePlatform { windows_x64: false, macos_arm64: true, macos_x64: false };
+    const MACOS_X64: EnginePlatform = EnginePlatform { windows_x64: false, macos_arm64: false, macos_x64: true };
+    const OTHER: EnginePlatform = EnginePlatform { windows_x64: false, macos_arm64: false, macos_x64: false };
 
     #[test]
     fn auto_resolves_per_platform() {
         assert_eq!(resolve_engine("auto", WINDOWS_X64), Ok(EngineKind::Qwen3Asr));
         assert_eq!(resolve_engine("auto", MACOS_ARM64), Ok(EngineKind::TinyAsr));
+        assert_eq!(resolve_engine("auto", MACOS_X64), Ok(EngineKind::Whisper));
         assert_eq!(resolve_engine("auto", OTHER), Ok(EngineKind::Whisper));
         assert_eq!(resolve_engine("  ", MACOS_ARM64), Ok(EngineKind::TinyAsr));
         assert_eq!(resolve_engine(" AUTO ", WINDOWS_X64), Ok(EngineKind::Qwen3Asr));
+    }
+
+    #[test]
+    fn explicit_qwen3_asr_resolves_on_macos_arm64_and_x64() {
+        assert_eq!(resolve_engine("qwen3_asr", MACOS_ARM64), Ok(EngineKind::Qwen3Asr));
+        assert_eq!(resolve_engine("qwen3_asr", MACOS_X64), Ok(EngineKind::Qwen3Asr));
+        assert_eq!(resolve_engine(" Qwen3_ASR ", MACOS_X64), Ok(EngineKind::Qwen3Asr));
+    }
+
+    #[test]
+    fn explicit_tinyasr_stays_on_windows_x64_and_apple_silicon() {
+        assert_eq!(resolve_engine("tinyasr", MACOS_X64), Err(EngineError::TinyAsrUnsupported));
+        assert_eq!(resolve_engine("tinyasr", OTHER), Err(EngineError::TinyAsrUnsupported));
     }
 
     #[test]
@@ -254,13 +279,14 @@ mod tests {
     fn legacy_whistle_is_an_alias_of_tinyasr() {
         assert_eq!(resolve_engine("whistle", WINDOWS_X64), Ok(EngineKind::TinyAsr));
         assert_eq!(resolve_engine("whistle", MACOS_ARM64), Ok(EngineKind::TinyAsr));
+        assert_eq!(resolve_engine("whistle", MACOS_X64), Err(EngineError::TinyAsrUnsupported));
         assert_eq!(resolve_engine("whistle", OTHER), Err(EngineError::TinyAsrUnsupported));
     }
 
     #[test]
     fn unsupported_and_invalid_requests_have_python_messages() {
-        let qwen = resolve_engine("qwen3_asr", MACOS_ARM64).unwrap_err();
-        assert_eq!(qwen.to_string(), "Qwen3-ASR local está disponible en Windows x64.");
+        let qwen = resolve_engine("qwen3_asr", OTHER).unwrap_err();
+        assert_eq!(qwen.to_string(), "Qwen3-ASR local está disponible en Windows x64 y macOS.");
         assert_eq!(resolve_engine("qwen3_asr", OTHER), Err(EngineError::QwenUnsupported));
         let tiny = resolve_engine("tinyasr", OTHER).unwrap_err();
         assert_eq!(tiny.to_string(), "TinyASR local está disponible en Windows x64 y macOS Apple Silicon.");
@@ -272,7 +298,14 @@ mod tests {
     fn auto_order_starts_with_the_auto_choice_and_ends_with_whisper() {
         assert_eq!(auto_order(WINDOWS_X64), [EngineKind::Qwen3Asr, EngineKind::TinyAsr, EngineKind::Whisper]);
         assert_eq!(auto_order(MACOS_ARM64), [EngineKind::TinyAsr, EngineKind::Whisper]);
+        assert_eq!(auto_order(MACOS_X64), [EngineKind::Whisper]);
         assert_eq!(auto_order(OTHER), [EngineKind::Whisper]);
+    }
+
+    #[test]
+    fn qwen3_asr_is_never_a_silent_auto_fallback_on_macos() {
+        assert!(!auto_order(MACOS_ARM64).contains(&EngineKind::Qwen3Asr));
+        assert!(!auto_order(MACOS_X64).contains(&EngineKind::Qwen3Asr));
     }
 
     #[test]
@@ -422,6 +455,18 @@ mod tests {
     }
 
     #[test]
+    fn explicit_qwen3_asr_on_macos_loads_qwen_without_fallback() {
+        for platform in [MACOS_ARM64, MACOS_X64] {
+            let loader = FakeLoader::new(&[EngineKind::TinyAsr, EngineKind::Whisper]);
+            let log = RecordingLog::new();
+            let request = EngineRequest { requested: "qwen3_asr", whisper_size: "small" };
+            assert_eq!(run(request, platform, &loader, &log), Err(missing(EngineKind::Qwen3Asr).to_string()));
+            assert_eq!(loader.attempts(), [EngineKind::Qwen3Asr]);
+            assert!(log.lines().is_empty());
+        }
+    }
+
+    #[test]
     fn explicit_working_engine_is_returned() {
         let loader = FakeLoader::new(&[EngineKind::Whisper]);
         let log = RecordingLog::new();
@@ -435,8 +480,8 @@ mod tests {
         let log = RecordingLog::new();
         let request = EngineRequest { requested: "qwen3_asr", whisper_size: "small" };
         assert_eq!(
-            run(request, MACOS_ARM64, &loader, &log),
-            Err("Qwen3-ASR local está disponible en Windows x64.".into())
+            run(request, OTHER, &loader, &log),
+            Err("Qwen3-ASR local está disponible en Windows x64 y macOS.".into())
         );
         assert!(loader.attempts().is_empty());
     }
