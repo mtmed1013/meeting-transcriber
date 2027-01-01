@@ -702,10 +702,14 @@
         // ---------- Session: settings summary ----------
 
         // Engine that runs for `choice` on the platform described by the settings view `v`.
+        // Automático follows the platform default (Windows x64: Qwen3-ASR, Apple Silicon: TinyASR,
+        // elsewhere: Whisper), mirroring mt-stt resolve_engine; support flags are not the rule.
         function resolveSttEngine(choice, v) {
           if (choice !== "auto") return choice;
-          if (v && v.qwen3AsrSupported) return "qwen3_asr";
-          if (v && v.tinyAsrSupported) return "tinyasr";
+          var os = v && v.platformOs;
+          var arch = v && v.platformArch;
+          if (os === "windows" && arch === "x86_64") return "qwen3_asr";
+          if (os === "macos" && arch === "aarch64") return "tinyasr";
           return "whisper";
         }
 
@@ -878,14 +882,14 @@
 
         // ---------- STT ----------
 
-        // Explicit choices run as chosen; Automático prefers Qwen3-ASR, then TinyASR, then Whisper.
+        // Explicit choices run as chosen; Automático follows the platform default (see resolveSttEngine).
         function effectiveSttEngine() {
           return resolveSttEngine($("sttEngine").value, state.view);
         }
 
         var STT_ENGINE_HINTS = {
-          qwen3_asr: "Qwen3-ASR 0.6B (~1 GB, CPU, sin conexión) se usa en este equipo (Windows).",
-          tinyasr: "TinyASR (~32 MB, CPU, sin conexión) usa un único modelo fijo sin variantes de tamaño."
+          qwen3_asr: "Qwen3-ASR 0.6B (~1 GB, CPU, sin conexión) disponible en Windows y macOS. Automático lo usa en Windows x64.",
+          tinyasr: "TinyASR (~32 MB, CPU, sin conexión) usa un único modelo fijo. Automático lo usa en macOS Apple Silicon."
         };
 
         // Whisper-only controls (model size, VAD filter) are hidden while TinyASR or Qwen3-ASR is active.

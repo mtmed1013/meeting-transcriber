@@ -232,13 +232,14 @@ struct ProvisionProgress {
 }
 
 /// Engine that runs for `engine` on `platform`. `auto` picks Qwen3-ASR on Windows x64, TinyASR
-/// on macOS Apple Silicon and Whisper elsewhere, like `mt-stt` `resolve_engine`. Pure.
+/// on macOS Apple Silicon and Whisper elsewhere (macOS Intel included), like `mt-stt`
+/// `resolve_engine`. Qwen3-ASR is never the automatic choice on macOS. Pure.
 pub fn resolve_engine(engine: SttEngine, platform: Platform) -> EngineKind {
     match engine {
         SttEngine::Qwen3Asr => EngineKind::Qwen3Asr,
         SttEngine::TinyAsr => EngineKind::TinyAsr,
         SttEngine::Whisper => EngineKind::Whisper,
-        SttEngine::Auto if platform.qwen3_asr_supported() => EngineKind::Qwen3Asr,
+        SttEngine::Auto if platform.auto_prefers_qwen3_asr() => EngineKind::Qwen3Asr,
         SttEngine::Auto if platform.tinyasr_supported() => EngineKind::TinyAsr,
         SttEngine::Auto => EngineKind::Whisper,
     }
@@ -248,7 +249,7 @@ pub fn resolve_engine(engine: SttEngine, platform: Platform) -> EngineKind {
 pub fn unsupported_reason(kind: EngineKind, platform: Platform) -> Option<&'static str> {
     match kind {
         EngineKind::Qwen3Asr if !platform.qwen3_asr_supported() => {
-            Some("Qwen3-ASR local está disponible en Windows x64.")
+            Some("Qwen3-ASR local está disponible en Windows x64 y macOS.")
         }
         EngineKind::TinyAsr if !platform.tinyasr_supported() => {
             Some("TinyASR local está disponible en Windows x64 y macOS Apple Silicon.")
@@ -868,20 +869,31 @@ mod tests {
     }
 
     #[test]
+    fn explicit_qwen3_asr_is_allowed_on_macos_and_never_an_auto_choice() {
+        assert_eq!(resolve_engine(SttEngine::Qwen3Asr, MAC_ARM), EngineKind::Qwen3Asr);
+        assert_eq!(resolve_engine(SttEngine::Qwen3Asr, MAC_INTEL), EngineKind::Qwen3Asr);
+        assert_eq!(unsupported_reason(EngineKind::Qwen3Asr, MAC_ARM), None);
+        assert_eq!(unsupported_reason(EngineKind::Qwen3Asr, MAC_INTEL), None);
+        assert_ne!(resolve_engine(SttEngine::Auto, MAC_ARM), EngineKind::Qwen3Asr);
+        assert_ne!(resolve_engine(SttEngine::Auto, MAC_INTEL), EngineKind::Qwen3Asr);
+    }
+
+    #[test]
     fn explicit_engine_choice_is_kept_and_checked_against_the_platform() {
         assert_eq!(resolve_engine(SttEngine::Whisper, WINDOWS_X64), EngineKind::Whisper);
         assert_eq!(resolve_engine(SttEngine::TinyAsr, MAC_INTEL), EngineKind::TinyAsr);
         assert_eq!(resolve_engine(SttEngine::Qwen3Asr, MAC_ARM), EngineKind::Qwen3Asr);
 
         assert_eq!(
-            unsupported_reason(EngineKind::Qwen3Asr, MAC_ARM),
-            Some("Qwen3-ASR local está disponible en Windows x64.")
+            unsupported_reason(EngineKind::Qwen3Asr, WINDOWS_ARM),
+            Some("Qwen3-ASR local está disponible en Windows x64 y macOS.")
         );
         assert_eq!(
             unsupported_reason(EngineKind::TinyAsr, MAC_INTEL),
             Some("TinyASR local está disponible en Windows x64 y macOS Apple Silicon.")
         );
         assert_eq!(unsupported_reason(EngineKind::TinyAsr, WINDOWS_X64), None);
+        assert_eq!(unsupported_reason(EngineKind::TinyAsr, MAC_ARM), None);
         assert_eq!(unsupported_reason(EngineKind::Qwen3Asr, WINDOWS_X64), None);
         for platform in [WINDOWS_X64, MAC_ARM, MAC_INTEL, LINUX] {
             assert_eq!(unsupported_reason(EngineKind::Whisper, platform), None);
@@ -1035,11 +1047,11 @@ mod tests {
     fn probe_status_reports_unsupported_engines_and_unpinned_whisper_sizes() {
         let scratch = tempfile::tempdir().unwrap();
         let qwen = AppSettings { stt_engine: SttEngine::Qwen3Asr, ..AppSettings::default() };
-        let status = probe_status(scratch.path(), &qwen, MAC_ARM);
+        let status = probe_status(scratch.path(), &qwen, LINUX);
         assert!(!status.installed);
         assert_eq!(status.engine, "qwen3_asr");
         assert_eq!(status.model_label, "Qwen3-ASR 0.6B");
-        assert_eq!(status.detail, "Qwen3-ASR local está disponible en Windows x64.");
+        assert_eq!(status.detail, "Qwen3-ASR local está disponible en Windows x64 y macOS.");
 
         let medium = AppSettings {
             stt_engine: SttEngine::Whisper,

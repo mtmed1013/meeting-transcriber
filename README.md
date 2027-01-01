@@ -31,13 +31,20 @@ Desde la pestaña **Transcripción (STT)**, al pulsar **Descargar modelo selecci
 
 | Motor (`TRANSCRIPTION_ENGINE`) | Plataformas | Tamaño | Carpeta en `stt-models/` |
 | --- | --- | --- | --- |
-| **Qwen3-ASR 0.6B** (`qwen3_asr`), int8 con sherpa-onnx | Windows x64 | ~1.0 GB (6 archivos) | `qwen3-asr-0.6b/` (`conv_frontend.onnx`, `encoder.int8.onnx`, `decoder.int8.onnx`, `tokenizer/vocab.json`, `tokenizer/tokenizer_config.json`, `tokenizer/merges.txt`) |
+| **Qwen3-ASR 0.6B** (`qwen3_asr`), int8 con sherpa-onnx | Windows x64 y macOS (Apple Silicon e Intel) | ~1.0 GB (6 archivos) | `qwen3-asr-0.6b/` (`conv_frontend.onnx`, `encoder.int8.onnx`, `decoder.int8.onnx`, `tokenizer/vocab.json`, `tokenizer/tokenizer_config.json`, `tokenizer/merges.txt`) |
 | **TinyASR** (`tinyasr`), pack `en-es-it-pt` | Windows x64 y macOS Apple Silicon | ~32 MB comprimido (36.9 MB + VAD de 2.2 MB) | `tinyasr/` (`en-es-it-pt.tzf`, `silero_vad.onnx`; se descargan en `.gz` y se descomprimen) |
 | **Whisper small** (`whisper`), int8 con sherpa-onnx | Todas | ~375 MB (3 archivos) | `whisper-small/` (`small-encoder.int8.onnx`, `small-decoder.int8.onnx`, `small-tokens.txt`) |
 
-- **Automático** (`auto`, por defecto) elige **Qwen3-ASR 0.6B** en Windows x64, **TinyASR** en macOS Apple Silicon y **Whisper small** en el resto (por ejemplo macOS Intel). Qwen3-ASR se eligió para Windows porque rinde mejor en español que los modelos pequeños.
-- **Respaldos**: solo en `Automático`, si el motor preferido no carga (por ejemplo, su modelo no está instalado) el worker prueba, con un aviso, los siguientes motores disponibles: Qwen3-ASR → TinyASR → Whisper small. Un motor elegido explícitamente no cae a otro: informa su propio error.
-- También puedes elegir **TinyASR (español)**, **Whisper** o **Qwen3-ASR (0.6B)** manualmente; las opciones que no existen en el equipo aparecen desactivadas. Whisper solo tiene fijado el tamaño `small`.
+- **Automático** (`auto`, por defecto) elige según la plataforma:
+
+  | Plataforma | Motor de `Automático` |
+  |---|---|
+  | Windows x64 | **Qwen3-ASR 0.6B** (rinde mejor en español que los modelos pequeños) |
+  | macOS Apple Silicon (`aarch64`) | **TinyASR** (~32 MB) |
+  | Resto (por ejemplo macOS Intel, Windows ARM) | **Whisper small** |
+
+- **Respaldos**: solo en `Automático`, si el motor preferido no carga (por ejemplo, su modelo no está instalado) el worker prueba, con un aviso, los siguientes motores disponibles: Windows x64 → Qwen3-ASR → TinyASR → Whisper small; macOS Apple Silicon → TinyASR → Whisper small. En macOS, Qwen3-ASR **no** entra al respaldo automático: solo se usa si lo eliges explícitamente. Un motor elegido explícitamente no cae a otro: informa su propio error.
+- También puedes elegir **TinyASR (español)**, **Whisper** o **Qwen3-ASR (0.6B)** manualmente; las opciones que no existen en el equipo aparecen desactivadas. TinyASR solo existe en Windows x64 y macOS Apple Silicon; Qwen3-ASR en Windows x64 y macOS. Whisper solo tiene fijado el tamaño `small`.
 - Las configuraciones antiguas con el motor `whistle` (Cactus Whistle, ya retirado) se cargan como `tinyasr`.
 - Los dispositivos de audio de Windows se listan con `mt-stt-worker --list-devices` (una línea JSON con micrófonos y altavoces).
 
