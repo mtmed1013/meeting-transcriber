@@ -1,5 +1,5 @@
-//! Locates a Python >= 3.10 interpreter with the host's native architecture for Meeting
-//! Transcriber's local speech-to-text and AI runtimes.
+//! Locates a Python interpreter with the host's native architecture for Meeting Transcriber's
+//! local MLX AI runtime (Apple Silicon). Speech-to-text no longer needs Python.
 
 use crate::stt_provisioning::hidden_command;
 use serde::Deserialize;
@@ -9,8 +9,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Oldest accepted Python 3 minor version.
-pub const MIN_PYTHON_MINOR: u32 = 10;
 /// Oldest Python 3 minor version `mlx-lm` supports; the MLX runtime venv requires it.
 pub const MLX_PYTHON_MINOR: u32 = 11;
 /// Minor versions preferred over any other accepted version.
@@ -89,13 +87,8 @@ enum ArchFamily {
     X64,
 }
 
-/// Finds and probes Python candidates and returns the best compatible interpreter.
-pub fn discover_python() -> Result<PythonInstallation, String> {
-    discover_python_at_least(MIN_PYTHON_MINOR)
-}
-
-/// Like [`discover_python`], but accepts only Python 3 interpreters whose minor version is at least
-/// `minimum_minor`. Candidate collection, probing, and selection are shared with `discover_python`.
+/// Finds and probes Python candidates and returns the best interpreter with the host's native
+/// architecture whose Python 3 minor version is at least `minimum_minor`.
 pub fn discover_python_at_least(minimum_minor: u32) -> Result<PythonInstallation, String> {
     select_python_at_least(
         platform_candidates(),
@@ -103,13 +96,6 @@ pub fn discover_python_at_least(minimum_minor: u32) -> Result<PythonInstallation
         env::consts::ARCH,
         minimum_minor,
     )
-}
-
-/// Returns `true` only if the interpreter is Python >= 3.10 with the host's native architecture.
-pub fn is_python_compatible(executable: &Path) -> bool {
-    probe_candidate(&Candidate::direct(executable.to_path_buf()))
-        .map(|probe| is_compatible_probe(&probe, env::consts::ARCH))
-        .unwrap_or(false)
 }
 
 #[cfg(not(windows))]
@@ -345,12 +331,6 @@ fn arch_matches(host_arch: &str, machine: &str) -> bool {
     )
 }
 
-fn is_compatible_probe(probe: &ProbeResult, host_arch: &str) -> bool {
-    probe.version[0] == 3
-        && probe.version[1] >= MIN_PYTHON_MINOR
-        && arch_matches(host_arch, &probe.machine)
-}
-
 /// Preferred minors first, then the newest version; equal ranks keep discovery order.
 fn preference_rank(version: PythonVersion) -> (bool, PythonVersion) {
     (PREFERRED_MINOR_VERSIONS.contains(&version.minor), version)
@@ -477,7 +457,10 @@ fn no_compatible_python_error(host_arch: &str, minimum_minor: u32, rejected: &[S
 mod tests {
     use super::*;
 
-    /// The STT minimum (3.10); the shared selector is exercised through this default.
+    /// Oldest Python 3 minor version the shared selector is exercised with in these tests.
+    const MIN_PYTHON_MINOR: u32 = 10;
+
+    /// The shared selector with the [`MIN_PYTHON_MINOR`] minimum.
     fn select_python<F>(
         candidates: Vec<Candidate>,
         probe: F,
@@ -780,37 +763,6 @@ mod tests {
 
         assert_eq!(probes, 1);
         assert_eq!(selected.version.minor, 12);
-    }
-
-    #[test]
-    fn venv_compatibility_requires_supported_version_and_native_architecture() {
-        let native = ProbeResult {
-            version: [3, 12, 4],
-            machine: "arm64".into(),
-            executable: None,
-        };
-        assert!(is_compatible_probe(&native, "aarch64"));
-
-        let old = ProbeResult {
-            version: [3, 9, 6],
-            machine: "arm64".into(),
-            executable: None,
-        };
-        assert!(!is_compatible_probe(&old, "aarch64"));
-
-        let foreign = ProbeResult {
-            version: [3, 12, 4],
-            machine: "x86_64".into(),
-            executable: None,
-        };
-        assert!(!is_compatible_probe(&foreign, "aarch64"));
-    }
-
-    #[test]
-    fn missing_venv_interpreter_is_not_compatible() {
-        assert!(!is_python_compatible(Path::new(
-            "/fake/does-not-exist/python3"
-        )));
     }
 
     #[test]
