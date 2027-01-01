@@ -8,9 +8,12 @@ pub const GUI_EVENTS_FLAG: &str = "--gui-events";
 pub const WAV_FLAG: &str = "--wav";
 /// Flag overriding the models directory for the smoke mode.
 pub const MODELS_DIR_FLAG: &str = "--models-dir";
-/// Usage text printed when no input source is given.
-pub const USAGE: &str = "Uso: mt-stt-worker [--gui-events] --wav <archivo.wav> [--wav <archivo.wav>...] [--models-dir <dir>]\n\
-La captura de audio en vivo (macOS/Windows) llega en F2/F3; por ahora usa --wav para probar el motor.";
+/// Flag overriding the macOS audio helper binary (`MAC_AUDIO_HELPER`).
+pub const MAC_AUDIO_HELPER_FLAG: &str = "--mac-audio-helper";
+/// Usage text printed when the worker has no usable input source.
+pub const USAGE: &str = "Uso: mt-stt-worker [--gui-events] [--wav <archivo.wav> ...] [--models-dir <dir>] [--mac-audio-helper <ruta>]\n\
+Sin --wav, en macOS inicia la captura en vivo del sistema + micrófono (macOS 15+ para micrófono nativo).\n\
+La captura en vivo de Windows llega en F3; en otras plataformas usa --wav para probar el motor.";
 
 /// Parsed invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -18,6 +21,7 @@ pub struct Cli {
     pub gui_events: bool,
     pub wav_paths: Vec<PathBuf>,
     pub models_dir: Option<PathBuf>,
+    pub mac_audio_helper: Option<PathBuf>,
 }
 
 /// Parses `args` (without the program name). Unknown flags are ignored, like the Python worker.
@@ -41,6 +45,11 @@ where
                     cli.models_dir = Some(PathBuf::from(dir.as_ref()));
                 }
             }
+            MAC_AUDIO_HELPER_FLAG => {
+                if let Some(path) = iter.next() {
+                    cli.mac_audio_helper = Some(PathBuf::from(path.as_ref()));
+                }
+            }
             _ => {}
         }
     }
@@ -62,6 +71,12 @@ mod tests {
         let cli = parse(["--wav", "a.wav", "--gui-events", "--wav", "b.wav"]);
         assert_eq!(cli.wav_paths, vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")]);
         assert!(cli.gui_events);
+    }
+
+    #[test]
+    fn mac_audio_helper_is_parsed() {
+        let cli = parse(["--mac-audio-helper", "/opt/helper"]);
+        assert_eq!(cli.mac_audio_helper, Some(PathBuf::from("/opt/helper")));
     }
 
     #[test]

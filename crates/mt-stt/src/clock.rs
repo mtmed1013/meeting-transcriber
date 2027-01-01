@@ -16,6 +16,44 @@ pub trait Clock {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
+/// Monotonic nanoseconds source aligned with the macOS helper's host-clock timestamps
+/// (same domain as Python's `time.monotonic_ns()`).
+pub trait MonoClock {
+    /// Monotonic time in nanoseconds.
+    fn now_ns(&self) -> i64;
+}
+
+/// Real monotonic clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemMono;
+
+impl MonoClock for SystemMono {
+    #[cfg(unix)]
+    fn now_ns(&self) -> i64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // The helper stamps packets with the host clock, which stops while the Mac sleeps.
+        // CLOCK_MONOTONIC keeps counting on macOS, so it would drift after every sleep.
+        #[cfg(target_os = "macos")]
+        const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+        #[cfg(not(target_os = "macos"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        // SAFETY: `ts` is a valid, writable timespec for the whole call.
+        unsafe {
+            libc::clock_gettime(CLOCK, &mut ts);
+        }
+        ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+    }
+
+    #[cfg(not(unix))]
+    fn now_ns(&self) -> i64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as i64)
+            .unwrap_or(0)
+    }
+}
+
 impl Clock for SystemClock {
     fn now_monotonic(&self) -> Instant {
         Instant::now()

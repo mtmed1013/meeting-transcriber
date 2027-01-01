@@ -43,6 +43,7 @@ pub mod vars {
     pub const WINDOWS_BUFFER_SECONDS: &str = "WINDOWS_BUFFER_SECONDS";
     pub const MAC_SYSTEM_GAIN: &str = "MAC_SYSTEM_GAIN";
     pub const MAC_MICROPHONE_GAIN: &str = "MAC_MICROPHONE_GAIN";
+    pub const MAC_AUDIO_HELPER: &str = "MAC_AUDIO_HELPER";
     pub const MT_MODELS_DIR: &str = "MT_MODELS_DIR";
     pub const MT_OUTPUT_FILE: &str = "MT_OUTPUT_FILE";
     pub const HOME: &str = "HOME";
@@ -109,6 +110,7 @@ pub struct WorkerConfig {
     pub windows_buffer_seconds: f64,
     pub mac_system_gain: f64,
     pub mac_microphone_gain: f64,
+    pub mac_audio_helper: Option<PathBuf>,
     pub obsidian_dir: PathBuf,
     pub models_dir_override: Option<PathBuf>,
     pub output_file_override: Option<PathBuf>,
@@ -129,6 +131,7 @@ impl WorkerConfig {
             windows_buffer_seconds: windows_buffer_seconds(env),
             mac_system_gain: float_or(env, vars::MAC_SYSTEM_GAIN, DEFAULT_MAC_GAIN),
             mac_microphone_gain: float_or(env, vars::MAC_MICROPHONE_GAIN, DEFAULT_MAC_GAIN),
+            mac_audio_helper: trimmed(env, vars::MAC_AUDIO_HELPER).map(PathBuf::from),
             obsidian_dir: obsidian_dir(env, home, is_windows),
             models_dir_override: model_dir_override(env),
             output_file_override: output_file_override(env),
@@ -215,6 +218,16 @@ mod tests {
         assert_eq!(windows_buffer_seconds(&env_of(&[])), 1.0);
         assert_eq!(windows_buffer_seconds(&env_of(&[("WINDOWS_BUFFER_SECONDS", "0.05")])), 0.2);
         assert_eq!(windows_buffer_seconds(&env_of(&[("WINDOWS_BUFFER_SECONDS", "2.5")])), 2.5);
+    }
+
+    #[test]
+    fn mac_audio_helper_override_is_trimmed_and_optional() {
+        assert_eq!(
+            WorkerConfig::from_env(&env_of(&[("MAC_AUDIO_HELPER", " /opt/helper ")]), Path::new("/h"), false)
+                .mac_audio_helper,
+            Some(PathBuf::from("/opt/helper"))
+        );
+        assert_eq!(WorkerConfig::from_env(&env_of(&[("MAC_AUDIO_HELPER", "   ")]), Path::new("/h"), false).mac_audio_helper, None);
     }
 
     #[test]
